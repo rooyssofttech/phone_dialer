@@ -39,7 +39,11 @@ enum class SettingsSection {
 @Composable
 fun SettingsScreen(
     onThemeChange: (ThemeMode) -> Unit,
-    onOpenAbout: (() -> Unit)? = null
+    onOpenAbout: (() -> Unit)? = null,
+    googleAccounts: List<String> = emptyList(),
+    selectedGoogleAccount: String? = null,
+    onSelectGoogleAccount: (String) -> Unit = {},
+    onSyncGoogleContacts: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember { PreferencesManager.getInstance(context) }
@@ -52,6 +56,7 @@ fun SettingsScreen(
     var showDisplayOptionsDialog by remember { mutableStateOf(false) }
     var showSoundsVibrationDialog by remember { mutableStateOf(false) }
     var showFlipToSilenceDialog by remember { mutableStateOf(false) }
+    var showGoogleAccountDialog by remember { mutableStateOf(false) }
 
     // State bindings
     var isCallerIdSpamEnabled by remember { mutableStateOf(prefs.isBlockSpamCallsEnabled()) }
@@ -229,6 +234,38 @@ fun SettingsScreen(
                                 Button(onClick = { requestDefaultDialer() }) {
                                     Text("Set as Default Phone App")
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // Google Contacts Sync Category
+                if (googleAccounts.isNotEmpty()) {
+                    item {
+                        SettingsCategoryHeader("Google Contacts Sync")
+                        Card(shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column {
+                                val accountLabel = when {
+                                    selectedGoogleAccount == com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS -> "All Gmail Accounts"
+                                    !selectedGoogleAccount.isNullOrBlank() -> selectedGoogleAccount
+                                    else -> googleAccounts.first()
+                                }
+                                SettingsItemRow(
+                                    title = "Active Gmail Account",
+                                    icon = Icons.Default.AccountCircle,
+                                    subtitle = accountLabel,
+                                    onClick = { showGoogleAccountDialog = true }
+                                )
+                                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+                                SettingsItemRow(
+                                    title = "Sync contacts with Gmail",
+                                    icon = Icons.Default.Sync,
+                                    subtitle = "Fetch and sync contacts with $accountLabel",
+                                    onClick = {
+                                        onSyncGoogleContacts()
+                                        Toast.makeText(context, "Syncing contacts with $accountLabel…", Toast.LENGTH_SHORT).show()
+                                    }
+                                )
                             }
                         }
                     }
@@ -677,6 +714,62 @@ fun SettingsScreen(
     // ========================================================
 
     // 1. Caller ID & Spam Dialog
+    if (showGoogleAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showGoogleAccountDialog = false },
+            title = { Text("Select Gmail Account", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onSelectGoogleAccount(com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS)
+                                showGoogleAccountDialog = false
+                            }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = selectedGoogleAccount == com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS,
+                            onClick = {
+                                onSelectGoogleAccount(com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS)
+                                showGoogleAccountDialog = false
+                            }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("All Gmail Accounts", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    }
+                    googleAccounts.forEach { acc ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectGoogleAccount(acc)
+                                    showGoogleAccountDialog = false
+                                }
+                                .padding(vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = acc == selectedGoogleAccount,
+                                onClick = {
+                                    onSelectGoogleAccount(acc)
+                                    showGoogleAccountDialog = false
+                                }
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(acc, fontSize = 13.5.sp)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGoogleAccountDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
     if (showCallerIdSpamDialog) {
         AlertDialog(
             onDismissRequest = { showCallerIdSpamDialog = false },

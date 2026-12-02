@@ -113,10 +113,21 @@ class DialerKeepAliveService : Service() {
     private fun prewarmCaches() {
         serviceScope.launch {
             try {
-                val contactsRepo = ContactsRepository(this@DialerKeepAliveService)
-                val callLogRepo = CallLogRepository(this@DialerKeepAliveService)
-                contactsRepo.syncDeviceContacts()
-                callLogRepo.syncDeviceCallLogs()
+                val hasContactsPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this@DialerKeepAliveService,
+                    android.Manifest.permission.READ_CONTACTS
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val hasCallLogPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                    this@DialerKeepAliveService,
+                    android.Manifest.permission.READ_CALL_LOG
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+                if (hasContactsPerm && ContactsRepository.getCachedContacts().isEmpty()) {
+                    ContactsRepository(this@DialerKeepAliveService).syncDeviceContacts()
+                }
+                if (hasCallLogPerm && CallLogRepository.getCachedCallLogs().isEmpty()) {
+                    CallLogRepository(this@DialerKeepAliveService).syncDeviceCallLogs()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
             }

@@ -85,13 +85,13 @@ fun FavoritesScreen(
                 }
             }
         } else {
+            val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().simpleScrollbar(listState),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 100.dp)
             ) {
                 items(favorites, key = { "${it.id}_${it.name}" }) { contact ->
-                    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
                     val num = contact.numbers.firstOrNull() ?: ""
 
                     Card(

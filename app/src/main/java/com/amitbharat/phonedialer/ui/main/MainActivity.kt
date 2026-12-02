@@ -92,10 +92,11 @@ class MainActivity : ComponentActivity() {
         })
 
         lifecycleScope.launch(Dispatchers.IO) {
-            // Immediate background pre-load of SMS threads and WhatsApp contacts
-            com.amitbharat.phonedialer.repository.SmsRepository.getInstance(this@MainActivity)
-                .loadThreads(contactsRepo.getCachedContacts())
-            com.amitbharat.phonedialer.utils.WhatsAppHelper.refreshWhatsAppContacts(this@MainActivity)
+            // Immediate background pre-load of SMS threads (WhatsApp contacts refresh is handled by ContactsRepository)
+            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+                com.amitbharat.phonedialer.repository.SmsRepository.getInstance(this@MainActivity)
+                    .loadThreads(contactsRepo.getCachedContacts())
+            }
         }
 
         setContent {
@@ -105,6 +106,15 @@ class MainActivity : ComponentActivity() {
             val favorites = remember(contacts) { contacts.filter { it.isFavorite } }
             val callLogs by callLogRepo.getAllCallLogs().collectAsState(initial = callLogRepo.getCachedCallLogs())
             val speedDials by callLogRepo.getSpeedDials().collectAsState(initial = emptyList())
+            val selectedGoogleAccount by ContactsRepository.selectedAccountFlow.collectAsState()
+            var googleAccounts by remember { mutableStateOf<List<String>>(emptyList()) }
+            LaunchedEffect(contacts) {
+                val accs = kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    contactsRepo.resolveActiveGoogleAccount()
+                    contactsRepo.getGoogleAccounts()
+                }
+                googleAccounts = accs
+            }
             val targetTab by targetTabState
             val targetChatAddress by targetChatAddressState
 
@@ -142,16 +152,39 @@ class MainActivity : ComponentActivity() {
                     favorites = favorites,
                     callLogs = callLogs,
                     speedDials = speedDials,
+                    googleAccounts = googleAccounts,
+                    selectedGoogleAccount = selectedGoogleAccount,
+                    onSelectGoogleAccount = { acc ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            contactsRepo.setSelectedGoogleAccountAndSync(acc)
+                        }
+                    },
                     initialTab = targetTab,
                     initialChatAddress = targetChatAddress,
                     onCallClick = { number, sim ->
                         initiateCall(number, sim)
                     },
-                    onAddContact = { contact ->
-                        lifecycleScope.launch { contactsRepo.addContact(contact) }
+                    onAddContact = { contact, targetAccount ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            if (contact.id > 0L) {
+                                contactsRepo.updateContact(contact, targetAccount)
+                            } else {
+                                contactsRepo.addContact(contact, targetAccount)
+                            }
+                            val savedLabel = targetAccount?.takeIf { it.isNotBlank() && it != ContactsRepository.ALL_GMAIL_ACCOUNTS }
+                                ?: contactsRepo.resolveActiveGoogleAccount()?.takeIf { it != ContactsRepository.ALL_GMAIL_ACCOUNTS }
+                                ?: "device"
+                            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                android.widget.Toast.makeText(
+                                    this@MainActivity,
+                                    "Contact saved to $savedLabel",
+                                    android.widget.Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
                     },
                     onToggleFavorite = { contact ->
-                        lifecycleScope.launch {
+                        lifecycleScope.launch(Dispatchers.IO) {
                             contactsRepo.updateContact(contact.copy(isFavorite = !contact.isFavorite))
                         }
                     },
@@ -160,6 +193,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onSyncDeviceContacts = {
                         lifecycleScope.launch(Dispatchers.IO) {
+                            contactsRepo.requestGoogleContactSync()
                             contactsRepo.syncDeviceContacts()
                             callLogRepo.syncDeviceCallLogs()
                             com.amitbharat.phonedialer.repository.SmsRepository.getInstance(this@MainActivity)
@@ -168,7 +202,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onThemeChange = { mode -> themeMode = mode },
                     onLoadMoreCallLogs = {
-                        lifecycleScope.launch { callLogRepo.loadMoreCallLogs(15) }
+                        lifecycleScope.launch { callLogRepo.loadMoreCallLogs(50) }
                     }
                 )
 
@@ -233,25 +267,19 @@ class MainActivity : ComponentActivity() {
     private var lastAutoSyncTime = 0L
     private fun autoSyncAllData(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (!force && (now - lastAutoSyncTime < 4000)) return // debounce rapid content observer updates
+        if (!force && (now - lastAutoSyncTime < 30_000)) return // debounce rapid content observer / resume updates
         lastAutoSyncTime = now
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
-                    val freshContacts = contactsRepo.fetchDeviceContactsDirectly()
-                    if (freshContacts.isNotEmpty()) {
-                        ContactsRepository.updateCachedContacts(freshContacts)
-                    }
+                    contactsRepo.syncDeviceContacts()
                 }
                 if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_CALL_LOG) == PackageManager.PERMISSION_GRANTED) {
-                    val freshLogs = callLogRepo.fetchDeviceCallLogsDirectly()
-                    if (freshLogs.isNotEmpty()) {
-                        CallLogRepository.updateCachedCallLogs(freshLogs)
-                    }
+                    callLogRepo.syncDeviceCallLogs()
                 }
                 if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
                     com.amitbharat.phonedialer.repository.SmsRepository.getInstance(this@MainActivity)
-                        .loadThreads(contactsRepo.getCachedContacts(), forceRefresh = true)
+                        .loadThreads(contactsRepo.getCachedContacts(), forceRefresh = force)
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
@@ -298,6 +326,7 @@ class MainActivity : ComponentActivity() {
         val permissions = mutableListOf(
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.GET_ACCOUNTS,
             Manifest.permission.CALL_PHONE,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.RECORD_AUDIO,
@@ -319,7 +348,7 @@ class MainActivity : ComponentActivity() {
         if (needed.isNotEmpty()) {
             permissionLauncher.launch(needed.toTypedArray())
         } else {
-            autoSyncAllData(force = true)
+            lastAutoSyncTime = System.currentTimeMillis() // Initial sync is already handled by Flow collectors & pre-load
             checkDefaultDialerRole()
         }
 

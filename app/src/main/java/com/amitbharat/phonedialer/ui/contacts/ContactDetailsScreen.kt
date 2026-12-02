@@ -45,6 +45,10 @@ import com.amitbharat.phonedialer.utils.ContactAvatar
 import java.text.SimpleDateFormat
 import java.util.*
 
+private val detailsDateFormat = java.lang.ThreadLocal.withInitial {
+    SimpleDateFormat("EEEE, dd MMM yyyy • hh:mm:ss a", Locale.getDefault())
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ContactDetailsScreen(
@@ -62,26 +66,46 @@ fun ContactDetailsScreen(
     val context = LocalContext.current
     BackHandler { onBack() }
 
-    val filteredLogs = remember(number, callLogs) {
+    val callLogRepo = remember(context) { com.amitbharat.phonedialer.repository.CallLogRepository(context) }
+
+    // Instant seed from in-memory callLogs (capped at 15) while device page 1 loads asynchronously
+    val initialSeed = remember(number, callLogs) {
         val cleanNum = number.replace("[^0-9+]".toRegex(), "")
-        callLogs.filter {
-            val c = it.number.replace("[^0-9+]".toRegex(), "")
-            c == cleanNum || (cleanNum.length >= 10 && c.endsWith(cleanNum.takeLast(10))) ||
-            (it.name != null && it.name.equals(name, ignoreCase = true))
+        val l10 = cleanNum.filter { it in '0'..'9' }.takeLast(10)
+        callLogs.asSequence()
+            .filter {
+                val c = it.number.replace("[^0-9+]".toRegex(), "")
+                c == cleanNum || (l10.length >= 7 && c.endsWith(l10)) ||
+                    (it.name != null && it.name.equals(name, ignoreCase = true))
+            }
+            .sortedByDescending { it.timestamp }
+            .take(15)
+            .toList()
+    }
+
+    var fetchedLogs by remember(number) { mutableStateOf(initialSeed) }
+    var hasMoreFromDevice by remember(number) { mutableStateOf(true) }
+    var isLoadingMore by remember(number) { mutableStateOf(false) }
+    var currentOffset by remember(number) { mutableIntStateOf(0) }
+
+    LaunchedEffect(number) {
+        isLoadingMore = true
+        val (page1, hasMore) = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = 0)
+        if (page1.isNotEmpty() || !hasMore) {
+            fetchedLogs = page1
         }
-        .distinctBy { item ->
-            val c = item.number.replace("[^0-9+]".toRegex(), "")
-            "${c}_${item.timestamp}_${item.callType}_${item.duration}"
-        }
-        .sortedByDescending { it.timestamp }
+        currentOffset = page1.size
+        hasMoreFromDevice = hasMore
+        isLoadingMore = false
+    }
+
+    val filteredLogs = remember(fetchedLogs) {
+        fetchedLogs.distinctBy { item ->
+            "${item.id}_${item.timestamp}_${item.callType}"
+        }.sortedByDescending { it.timestamp }
     }
 
     var selectedFilter by remember { mutableStateOf<CallType?>(null) } // null = All
-    var visibleLimit by remember { mutableIntStateOf(10) }
-
-    LaunchedEffect(selectedFilter) {
-        visibleLimit = 10
-    }
 
     val missedCount = remember(filteredLogs) {
         filteredLogs.count { it.callType == CallType.MISSED || it.callType == CallType.REJECTED }
@@ -103,22 +127,27 @@ fun ContactDetailsScreen(
         }
     }
 
-    val pagedLogs = remember(displayedLogs, visibleLimit) {
-        displayedLogs.take(visibleLimit)
-    }
+    val pagedLogs = displayedLogs
 
     val listState = rememberLazyListState()
     val shouldLoadMore = remember {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 2 && displayedLogs.size > visibleLimit
+            total > 0 && lastVisible >= total - 2 && hasMoreFromDevice && !isLoadingMore
         }
     }
 
     LaunchedEffect(shouldLoadMore.value) {
-        if (shouldLoadMore.value) {
-            visibleLimit = (visibleLimit + 10).coerceAtMost(displayedLogs.size)
+        if (shouldLoadMore.value && hasMoreFromDevice && !isLoadingMore) {
+            isLoadingMore = true
+            val (nextPage, hasMore) = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = currentOffset)
+            if (nextPage.isNotEmpty()) {
+                fetchedLogs = (fetchedLogs + nextPage).distinctBy { "${it.id}_${it.timestamp}_${it.callType}" }
+                currentOffset += nextPage.size
+            }
+            hasMoreFromDevice = hasMore && nextPage.isNotEmpty()
+            isLoadingMore = false
         }
     }
 
@@ -411,7 +440,7 @@ fun ContactDetailsScreen(
                     }
 
                     val formattedDateTime = remember(log.timestamp) {
-                        SimpleDateFormat("EEEE, dd MMM yyyy • hh:mm:ss a", Locale.getDefault()).format(Date(log.timestamp))
+                        detailsDateFormat.get()!!.format(Date(log.timestamp))
                     }
 
                     val logDurationText = remember(log.duration) {
@@ -457,35 +486,22 @@ fun ContactDetailsScreen(
                     }
                 }
 
-                // Lazy Loading Button when there are more calls
-                if (displayedLogs.size > pagedLogs.size) {
+                // Loading / Scroll for more indicator
+                if (isLoadingMore || hasMoreFromDevice) {
                     item {
-                        Card(
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 8.dp)
-                                .clickable { visibleLimit = (visibleLimit + 10).coerceAtMost(displayedLogs.size) },
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                            shape = RoundedCornerShape(12.dp)
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 12.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                                Spacer(Modifier.width(6.dp))
+                            if (isLoadingMore) {
+                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                            } else {
                                 Text(
-                                    text = "Load More Calls (${pagedLogs.size} of ${displayedLogs.size})",
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    text = "Scroll down to load older calls (${pagedLogs.size} loaded)",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }

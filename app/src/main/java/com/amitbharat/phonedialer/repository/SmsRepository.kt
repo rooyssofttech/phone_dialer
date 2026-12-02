@@ -32,13 +32,25 @@ class SmsRepository(private val context: Context) {
 
     @Volatile
     private var isLoaded = false
+    @Volatile
+    private var isSyncingThreads = false
 
     private val phoneLookupCache = ConcurrentHashMap<String, String>()
 
     fun getCachedThreads(): List<MessageThread> = _threads.value
 
+    private fun extractDigits(raw: String): String {
+        val len = raw.length
+        val sb = StringBuilder(len)
+        for (i in 0 until len) {
+            val c = raw[i]
+            if (c in '0'..'9') sb.append(c)
+        }
+        return sb.toString()
+    }
+
     fun normalizeNumber(raw: String): String {
-        val digits = raw.replace(Regex("[^0-9]"), "")
+        val digits = extractDigits(raw)
         return if (digits.length >= 7) digits.takeLast(10) else digits
     }
 
@@ -64,7 +76,7 @@ class SmsRepository(private val context: Context) {
         phoneLookupCache[address]?.let { return it.ifBlank { null } }
 
         // Non-phone sender IDs (alphanumeric like VM-HDFCBK) won't be in PhoneLookup
-        val digitsOnly = address.replace(Regex("[^0-9]"), "")
+        val digitsOnly = extractDigits(address)
         if (digitsOnly.length < 7) {
             phoneLookupCache[address] = ""
             return null
@@ -137,7 +149,7 @@ class SmsRepository(private val context: Context) {
             if (contactLookupMap.isNotEmpty()) {
                 val updated = _threads.value.map { th ->
                     if (th.contactName.isNullOrBlank()) {
-                        val resolved = contactLookupMap[th.normalizedNumber] ?: resolveContactName(th.displayAddress, contacts, contactLookupMap)
+                        val resolved = contactLookupMap[th.normalizedNumber]
                         if (resolved != null) th.copy(contactName = resolved) else th
                     } else th
                 }
@@ -145,6 +157,11 @@ class SmsRepository(private val context: Context) {
             }
             return@withContext
         }
+
+        if (isSyncingThreads && !forceRefresh) {
+            return@withContext
+        }
+        isSyncingThreads = true
 
         fun parseCursor(cursor: Cursor?, targetMap: LinkedHashMap<String, MutableList<SmsMessageItem>>) {
             cursor?.use {
@@ -238,6 +255,8 @@ class SmsRepository(private val context: Context) {
             isLoaded = true
         } catch (e: Exception) {
             e.printStackTrace()
+        } finally {
+            isSyncingThreads = false
         }
     }
 

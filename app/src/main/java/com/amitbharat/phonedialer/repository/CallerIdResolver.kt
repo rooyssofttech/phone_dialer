@@ -22,6 +22,21 @@ object CallerIdResolver {
 
     private val callerIdCache = ConcurrentHashMap<String, String>()
     private const val PREF_NAME = "caller_id_cache_prefs"
+    @Volatile
+    private var hasTruecallerProvider: Boolean? = null
+
+    private fun isTruecallerProviderAvailable(context: Context): Boolean {
+        hasTruecallerProvider?.let { return it }
+        val available = try {
+            val pm = context.packageManager
+            pm.resolveContentProvider("com.truecaller", 0) != null ||
+                pm.resolveContentProvider("com.truecaller.search", 0) != null
+        } catch (_: Exception) {
+            false
+        }
+        hasTruecallerProvider = available
+        return available
+    }
 
     fun extractDigits(raw: String): String {
         val sb = StringBuilder(raw.length)
@@ -152,9 +167,10 @@ object CallerIdResolver {
         )
         if (keys.isEmpty()) return null
 
-        // 1. Check in-memory cache
+        // 1. Check in-memory cache ("" means cached negative miss)
         for (k in keys) {
-            callerIdCache[k]?.let { return it }
+            val mem = callerIdCache[k]
+            if (mem != null) return mem.ifBlank { null }
         }
 
         // 2. Check SharedPreferences persistent cache
@@ -171,54 +187,56 @@ object CallerIdResolver {
 
         val key = if (last10.isNotBlank()) last10 else cleanNumber
 
-        // 3. Check Truecaller ContentProvider on device (com.truecaller)
-        try {
-            val searchUris = listOf(
-                Uri.parse("content://com.truecaller/search/$key"),
-                Uri.parse("content://com.truecaller/search/$cleanNumber"),
-                Uri.parse("content://com.truecaller.search/$key")
-            )
-            for (uri in searchUris) {
-                try {
-                    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                        if (cursor.moveToFirst()) {
-                            for (col in listOf("name", "display_name", "data1", "contact_name", "tc_name")) {
-                                val idx = cursor.getColumnIndex(col)
-                                if (idx >= 0) {
-                                    val valName = cursor.getString(idx)
-                                    if (!valName.isNullOrBlank() && valName != key && valName != cleanNumber) {
-                                        cacheCallerId(context, key, valName.trim())
-                                        return valName.trim()
+        // 3. Check Truecaller ContentProvider on device (only if provider exists)
+        if (isTruecallerProviderAvailable(context)) {
+            try {
+                val searchUris = listOf(
+                    Uri.parse("content://com.truecaller/search/$key"),
+                    Uri.parse("content://com.truecaller/search/$cleanNumber"),
+                    Uri.parse("content://com.truecaller.search/$key")
+                )
+                for (uri in searchUris) {
+                    try {
+                        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                for (col in listOf("name", "display_name", "data1", "contact_name", "tc_name")) {
+                                    val idx = cursor.getColumnIndex(col)
+                                    if (idx >= 0) {
+                                        val valName = cursor.getString(idx)
+                                        if (!valName.isNullOrBlank() && valName != key && valName != cleanNumber) {
+                                            cacheCallerId(context, key, valName.trim())
+                                            return valName.trim()
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                } catch (ignored: Exception) {}
-            }
-        } catch (ignored: Exception) {}
+                    } catch (ignored: Exception) {}
+                }
+            } catch (ignored: Exception) {}
 
-        // 4. Check RawContacts with account_type "com.truecaller" in ContactsContract
-        try {
-            val rawUri = ContactsContract.Data.CONTENT_URI
-            val selection = "${ContactsContract.CommonDataKinds.Phone.NUMBER} LIKE ? AND ${ContactsContract.RawContacts.ACCOUNT_TYPE} = ?"
-            val args = arrayOf("%$key%", "com.truecaller")
-            context.contentResolver.query(
-                rawUri,
-                arrayOf(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME),
-                selection,
-                args,
-                null
-            )?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val name = cursor.getString(0)
-                    if (!name.isNullOrBlank()) {
-                        cacheCallerId(context, key, name.trim())
-                        return name.trim()
+            // 4. Check RawContacts with account_type "com.truecaller" in ContactsContract
+            try {
+                val rawUri = ContactsContract.Data.CONTENT_URI
+                val selection = "${ContactsContract.CommonDataKinds.Phone.NUMBER} LIKE ? AND ${ContactsContract.RawContacts.ACCOUNT_TYPE} = ?"
+                val args = arrayOf("%$key%", "com.truecaller")
+                context.contentResolver.query(
+                    rawUri,
+                    arrayOf(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME),
+                    selection,
+                    args,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank()) {
+                            cacheCallerId(context, key, name.trim())
+                            return name.trim()
+                        }
                     }
                 }
-            }
-        } catch (ignored: Exception) {}
+            } catch (ignored: Exception) {}
+        }
 
         for (k in keys) {
             callerIdCache[k] = ""
@@ -229,6 +247,7 @@ object CallerIdResolver {
     fun cacheCallerId(context: Context, numberKey: String, name: String) {
         val trimmedName = name.trim()
         if (numberKey.isBlank() || trimmedName.isBlank()) return
+        if (callerIdCache[numberKey] == trimmedName) return
         val clean = extractCleanNumber(numberKey)
         val digits = extractDigits(numberKey)
         val last10 = if (digits.length >= 10) digits.takeLast(10) else digits

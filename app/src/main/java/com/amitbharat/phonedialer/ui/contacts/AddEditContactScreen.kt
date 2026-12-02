@@ -1,6 +1,8 @@
 package com.amitbharat.phonedialer.ui.contacts
 
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -16,19 +18,37 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.amitbharat.phonedialer.model.Contact
+import com.amitbharat.phonedialer.repository.ContactsRepository
 import com.amitbharat.phonedialer.ui.theme.AccentGreen
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AddEditContactScreen(
     initialContact: Contact? = null,
+    googleAccounts: List<String> = emptyList(),
+    selectedGoogleAccount: String? = null,
     onBack: () -> Unit,
-    onSave: (Contact) -> Unit
+    onSave: (Contact, String?) -> Unit
 ) {
+    val context = LocalContext.current
+    val repo = remember(context) { ContactsRepository(context) }
+    val resolvedAccounts = remember(googleAccounts) {
+        if (googleAccounts.isNotEmpty()) googleAccounts else repo.getGoogleAccounts()
+    }
+    var chosenAccount by remember(selectedGoogleAccount, resolvedAccounts) {
+        mutableStateOf(
+            selectedGoogleAccount?.takeIf { it.isNotBlank() && it != ContactsRepository.ALL_GMAIL_ACCOUNTS }
+                ?: resolvedAccounts.firstOrNull()
+        )
+    }
+    var showAccountMenu by remember { mutableStateOf(false) }
+
     var firstName by remember { mutableStateOf(initialContact?.name?.split(" ")?.firstOrNull() ?: "") }
     var lastName by remember { mutableStateOf(initialContact?.name?.split(" ")?.drop(1)?.joinToString(" ") ?: "") }
     var phonePrimary by remember { mutableStateOf(initialContact?.numbers?.firstOrNull() ?: "") }
@@ -38,13 +58,22 @@ fun AddEditContactScreen(
     var notes by remember { mutableStateOf(initialContact?.notes ?: "") }
     var isFavorite by remember { mutableStateOf(initialContact?.isFavorite ?: false) }
 
+    LaunchedEffect(initialContact?.id) {
+        if (initialContact != null && initialContact.id > 0) {
+            val enriched = repo.enrichContactDetails(initialContact)
+            if (email.isBlank() && !enriched.email.isNullOrBlank()) email = enriched.email
+            if (company.isBlank() && !enriched.company.isNullOrBlank()) company = enriched.company
+            if (notes.isBlank() && !enriched.notes.isNullOrBlank()) notes = enriched.notes
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 windowInsets = TopAppBarDefaults.windowInsets,
                 title = {
                     Text(
-                        text = if (initialContact == null) "Create Contact" else "Edit Contact",
+                        text = if (initialContact == null || initialContact.id <= 0L) "Create Contact" else "Edit Contact",
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp
                     )
@@ -58,35 +87,39 @@ fun AddEditContactScreen(
                     TextButton(
                         onClick = {
                             val fullName = (firstName.trim() + " " + lastName.trim()).trim()
-                            if (fullName.isNotBlank() && phonePrimary.isNotBlank()) {
-                                val numbersList = mutableListOf(phonePrimary.trim())
-                                if (phoneSecondary.isNotBlank()) numbersList.add(phoneSecondary.trim())
-
-                                val contactToSave = (initialContact?.copy(
-                                    name = fullName,
-                                    numbers = numbersList.distinct(),
-                                    email = email.ifBlank { null },
-                                    company = company.ifBlank { null },
-                                    notes = notes.ifBlank { null },
-                                    isFavorite = isFavorite
-                                ) ?: Contact(
-                                    name = fullName,
-                                    numbers = numbersList.distinct(),
-                                    email = email.ifBlank { null },
-                                    company = company.ifBlank { null },
-                                    notes = notes.ifBlank { null },
-                                    isFavorite = isFavorite
-                                ))
-                                onSave(contactToSave)
+                            val cleanPhone = phonePrimary.trim()
+                            if (cleanPhone.isBlank()) {
+                                Toast.makeText(context, "Please enter a phone number", Toast.LENGTH_SHORT).show()
+                                return@TextButton
                             }
+                            val effectiveName = fullName.ifBlank { cleanPhone }
+                            val numbersList = mutableListOf(cleanPhone)
+                            if (phoneSecondary.isNotBlank()) numbersList.add(phoneSecondary.trim())
+
+                            val contactToSave = (initialContact?.copy(
+                                name = effectiveName,
+                                numbers = numbersList.distinct(),
+                                email = email.ifBlank { null },
+                                company = company.ifBlank { null },
+                                notes = notes.ifBlank { null },
+                                isFavorite = isFavorite
+                            ) ?: Contact(
+                                name = effectiveName,
+                                numbers = numbersList.distinct(),
+                                email = email.ifBlank { null },
+                                company = company.ifBlank { null },
+                                notes = notes.ifBlank { null },
+                                isFavorite = isFavorite
+                            ))
+                            onSave(contactToSave, chosenAccount)
                         },
-                        enabled = firstName.isNotBlank() || phonePrimary.isNotBlank()
+                        enabled = firstName.isNotBlank() || lastName.isNotBlank() || phonePrimary.isNotBlank()
                     ) {
                         Text(
                             "Save",
                             fontWeight = FontWeight.Bold,
                             fontSize = 16.sp,
-                            color = if (firstName.isNotBlank() || phonePrimary.isNotBlank()) AccentGreen else Color.Gray
+                            color = if (phonePrimary.isNotBlank()) AccentGreen else Color.Gray
                         )
                     }
                 },
@@ -105,6 +138,72 @@ fun AddEditContactScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Save-to Gmail Account Selector Card
+            if (resolvedAccounts.isNotEmpty()) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAccountMenu = true }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.AccountCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Save to Google Account",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = chosenAccount ?: "Device",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Icon(Icons.Default.ArrowDropDown, contentDescription = "Select Gmail Account")
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showAccountMenu,
+                        onDismissRequest = { showAccountMenu = false }
+                    ) {
+                        resolvedAccounts.forEach { acc ->
+                            DropdownMenuItem(
+                                text = { Text(acc, fontSize = 14.sp) },
+                                leadingIcon = {
+                                    Icon(
+                                        if (acc == chosenAccount) Icons.Default.CheckCircle else Icons.Default.Email,
+                                        contentDescription = null,
+                                        tint = if (acc == chosenAccount) AccentGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    chosenAccount = acc
+                                    showAccountMenu = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             // Contact Avatar Header
             Box(
                 modifier = Modifier

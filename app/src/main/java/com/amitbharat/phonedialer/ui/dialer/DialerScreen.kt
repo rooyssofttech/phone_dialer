@@ -38,6 +38,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -65,11 +66,16 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
+private val dialerTimeFormat = java.lang.ThreadLocal.withInitial { SimpleDateFormat("hh:mm a", Locale.getDefault()) }
+private val dialerDateFormat = java.lang.ThreadLocal.withInitial { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+
 data class DayConsolidatedLog(
     val dayKey: String,
     val primaryId: Long,
     val name: String?,
     val number: String,
+    val photoUri: String?,
+    val formattedTime: String,
     val latestTimestamp: Long,
     val callType: CallType,
     val count: Int,
@@ -268,6 +274,7 @@ fun DialerScreen(
 
     val shouldLoadMore = remember {
         derivedStateOf {
+            if (!com.amitbharat.phonedialer.repository.CallLogRepository.hasMoreCallLogs) return@derivedStateOf false
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             total > 0 && lastVisible >= total - 3
@@ -321,7 +328,8 @@ fun DialerScreen(
         val todayMs = cal.timeInMillis
         val yesterdayMs = todayMs - 24 * 60 * 60 * 1000L
 
-        val dateFormat = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
+        val dateFormat = dialerDateFormat.get()!!
+        val timeFormat = dialerTimeFormat.get()!!
         val dayBuckets = LinkedHashMap<String, MutableList<CallLogItem>>()
 
         for (item in callLogs) {
@@ -380,6 +388,8 @@ fun DialerScreen(
                         primaryId = first.id,
                         name = bestName,
                         number = first.number,
+                        photoUri = matchedContact?.photoUri,
+                        formattedTime = timeFormat.format(Date(first.timestamp)),
                         latestTimestamp = first.timestamp,
                         callType = first.callType,
                         count = sortedItems.size,
@@ -640,6 +650,7 @@ fun DialerScreen(
                                 }
                             }
                         } else {
+                        val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 2.dp).simpleScrollbar(listState),
@@ -677,18 +688,14 @@ fun DialerScreen(
                                         CallType.BLOCKED -> "Blocked"
                                     }
 
-                                    val formattedTime = remember(group.latestTimestamp) {
-                                        SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(group.latestTimestamp))
-                                    }
-                                    val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                                    val formattedTime = group.formattedTime
 
                                     Card(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(vertical = 3.dp)
                                             .clickable {
-                                                val matchedPhoto = allContacts.find { it.name == group.name }?.photoUri
-                                                onContactClick(group.name ?: group.number, group.number, matchedPhoto)
+                                                onContactClick(group.name ?: group.number, group.number, group.photoUri)
                                             },
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                         shape = RoundedCornerShape(16.dp),
@@ -701,7 +708,7 @@ fun DialerScreen(
                                         ) {
                                             ContactAvatar(
                                                 name = group.name ?: group.number,
-                                                photoUri = allContacts.find { it.name == group.name }?.photoUri,
+                                                photoUri = group.photoUri,
                                                 size = 42.dp,
                                                 fontSize = 16.sp
                                             )
@@ -785,7 +792,7 @@ fun DialerScreen(
                                 }
                             }
 
-                        if (onLoadMoreCallLogs != null && callLogs.isNotEmpty()) {
+                        if (onLoadMoreCallLogs != null && callLogs.isNotEmpty() && com.amitbharat.phonedialer.repository.CallLogRepository.hasMoreCallLogs) {
                             item(key = "btn_load_more_call_logs") {
                                 Card(
                                     modifier = Modifier
@@ -1075,11 +1082,20 @@ fun DialerScreen(
             }
         }
 
-        // Keypad Sheet
+        // Keypad Sheet with smooth Apple-like spring transition
         AnimatedVisibility(
             visible = isDialpadOpen,
-            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            enter = slideInVertically(
+                initialOffsetY = { it },
+                animationSpec = androidx.compose.animation.core.spring(
+                    dampingRatio = 0.86f,
+                    stiffness = androidx.compose.animation.core.Spring.StiffnessMediumLow
+                )
+            ) + fadeIn(animationSpec = androidx.compose.animation.core.tween(150)),
+            exit = slideOutVertically(
+                targetOffsetY = { it },
+                animationSpec = androidx.compose.animation.core.tween(180)
+            ) + fadeOut(animationSpec = androidx.compose.animation.core.tween(120)),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
             Card(
@@ -1298,6 +1314,7 @@ fun DialerScreen(
                                 row.forEach { (digit, speedIndex) ->
                                     DialKeyModern(
                                         digit = digit,
+                                        isVibrationEnabled = isVibrationEnabled,
                                         modifier = Modifier.weight(1f),
                                         onClick = { handleKeyPress(digit) },
                                         onLongClick = { if (speedIndex > 0 || digit == "0") handleLongPressDigit(speedIndex) }
@@ -1422,39 +1439,93 @@ fun DialerScreen(
     }
 }
 
+private fun dialpadSubLabel(digit: String): String = when (digit) {
+    "2" -> "ABC"
+    "3" -> "DEF"
+    "4" -> "GHI"
+    "5" -> "JKL"
+    "6" -> "MNO"
+    "7" -> "PQRS"
+    "8" -> "TUV"
+    "9" -> "WXYZ"
+    "0" -> "+"
+    else -> ""
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DialKeyModern(
     digit: String,
+    isVibrationEnabled: Boolean = true,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val view = androidx.compose.ui.platform.LocalView.current
+    val interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    val isPressed by androidx.compose.foundation.interaction.collectIsPressedAsState(interactionSource)
+    val scale by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (isPressed) 0.93f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = 0.7f,
+            stiffness = androidx.compose.animation.core.Spring.StiffnessHigh
+        ),
+        label = "dialKeyScale"
+    )
     val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val boxBg = if (isDark) Color(0xFF222631) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
     val boxBorder = if (isDark) BorderStroke(1.dp, Color(0xFF313745)) else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+    val subLabel = dialpadSubLabel(digit)
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = boxBg,
         border = boxBorder,
         modifier = modifier
             .height(58.dp)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick
+                interactionSource = interactionSource,
+                indication = androidx.compose.material3.ripple(),
+                onClick = {
+                    if (isVibrationEnabled) {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)
+                    }
+                    onClick()
+                },
+                onLongClick = {
+                    if (isVibrationEnabled) {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    }
+                    onLongClick()
+                }
             )
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
             modifier = Modifier.fillMaxSize()
         ) {
             Text(
                 text = digit,
-                fontSize = 24.sp,
+                fontSize = 23.sp,
                 fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                lineHeight = 24.sp
             )
+            if (subLabel.isNotEmpty()) {
+                Text(
+                    text = subLabel,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    lineHeight = 10.sp
+                )
+            }
         }
     }
 }

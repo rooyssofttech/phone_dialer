@@ -39,9 +39,12 @@ import com.amitbharat.phonedialer.utils.ContactAvatar
 @Composable
 fun ContactsScreen(
     contacts: List<Contact>,
+    googleAccounts: List<String> = emptyList(),
+    selectedGoogleAccount: String? = null,
+    onSelectGoogleAccount: (String) -> Unit = {},
     onCallClick: (String) -> Unit,
     onMessageClick: (String) -> Unit,
-    onAddContact: (Contact) -> Unit,
+    onAddContact: (Contact, String?) -> Unit,
     onToggleFavorite: (Contact) -> Unit = {},
     onSyncDeviceContacts: () -> Unit,
     onContactClick: (name: String, number: String, photoUri: String?, contact: Contact) -> Unit,
@@ -52,6 +55,7 @@ fun ContactsScreen(
     var searchQuery by remember { mutableStateOf("") }
     var isSearchOpen by remember { mutableStateOf(false) }
     var showAddScreen by remember { mutableStateOf(false) }
+    var showAccountMenu by remember { mutableStateOf(false) }
     var editingContact by remember { mutableStateOf<Contact?>(null) }
     val focusRequester = remember { FocusRequester() }
     val listState = rememberLazyListState()
@@ -113,12 +117,14 @@ fun ContactsScreen(
     if (showAddScreen || editingContact != null) {
         AddEditContactScreen(
             initialContact = editingContact,
+            googleAccounts = googleAccounts,
+            selectedGoogleAccount = selectedGoogleAccount,
             onBack = {
                 showAddScreen = false
                 editingContact = null
             },
-            onSave = { contact ->
-                onAddContact(contact)
+            onSave = { contact, targetAccount ->
+                onAddContact(contact, targetAccount)
                 showAddScreen = false
                 editingContact = null
             }
@@ -131,13 +137,14 @@ fun ContactsScreen(
                     .padding(horizontal = 12.dp, vertical = 2.dp)
             ) {
 
-                // Header Row (When search is inactive)
+                // Header Row with Gmail account selector & sync trigger (When search is inactive)
                 if (!isSearchOpen) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 4.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
                             text = "Contacts (${contacts.size})",
@@ -145,6 +152,100 @@ fun ContactsScreen(
                             fontSize = 14.sp,
                             color = MaterialTheme.colorScheme.primary
                         )
+
+                        if (googleAccounts.isNotEmpty()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                        modifier = Modifier.clickable { showAccountMenu = true }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Default.AccountCircle,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(5.dp))
+                                            val label = when {
+                                                selectedGoogleAccount == com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS -> "All Gmail"
+                                                !selectedGoogleAccount.isNullOrBlank() -> selectedGoogleAccount
+                                                else -> googleAccounts.first()
+                                            }
+                                            Text(
+                                                text = label,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.widthIn(max = 155.dp),
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Icon(
+                                                Icons.Default.ArrowDropDown,
+                                                contentDescription = "Switch Gmail Account",
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+
+                                    DropdownMenu(
+                                        expanded = showAccountMenu,
+                                        onDismissRequest = { showAccountMenu = false }
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("All Gmail Accounts", fontWeight = FontWeight.SemiBold) },
+                                            leadingIcon = {
+                                                Icon(
+                                                    if (selectedGoogleAccount == com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS)
+                                                        Icons.Default.CheckCircle else Icons.Default.People,
+                                                    contentDescription = null
+                                                )
+                                            },
+                                            onClick = {
+                                                showAccountMenu = false
+                                                onSelectGoogleAccount(com.amitbharat.phonedialer.repository.ContactsRepository.ALL_GMAIL_ACCOUNTS)
+                                            }
+                                        )
+                                        HorizontalDivider()
+                                        googleAccounts.forEach { acc ->
+                                            DropdownMenuItem(
+                                                text = { Text(acc, fontSize = 13.5.sp) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        if (acc == selectedGoogleAccount) Icons.Default.CheckCircle else Icons.Default.Email,
+                                                        contentDescription = null,
+                                                        tint = if (acc == selectedGoogleAccount) AccentGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                },
+                                                onClick = {
+                                                    showAccountMenu = false
+                                                    onSelectGoogleAccount(acc)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = onSyncDeviceContacts,
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.Sync,
+                                        contentDescription = "Sync Gmail Contacts",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -161,6 +262,7 @@ fun ContactsScreen(
                     }
                 } else {
                     Box(modifier = Modifier.fillMaxSize()) {
+                        val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
                         LazyColumn(
                             state = listState,
                             modifier = Modifier
@@ -172,6 +274,7 @@ fun ContactsScreen(
                             items(filteredContacts, key = { it.id }) { contact ->
                                 ContactItemRow(
                                     contact = contact,
+                                    isDark = isDark,
                                     onCallClick = { onCallClick(contact.numbers.firstOrNull() ?: "") },
                                     onMessageClick = { onMessageClick(contact.numbers.firstOrNull() ?: "") },
                                     onContactClick = { onContactClick(contact.name, contact.numbers.firstOrNull() ?: "", contact.photoUri, contact) }
@@ -352,11 +455,11 @@ fun ContactsScreen(
 @Composable
 fun ContactItemRow(
     contact: Contact,
+    isDark: Boolean = MaterialTheme.colorScheme.surface.luminance() < 0.5f,
     onCallClick: () -> Unit,
     onMessageClick: () -> Unit,
     onContactClick: () -> Unit
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
 
     Card(
         modifier = Modifier

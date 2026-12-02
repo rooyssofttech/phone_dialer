@@ -51,6 +51,15 @@ class PreferencesManager private constructor(context: Context) {
     fun getDefaultSim(): Int = prefs.getInt("default_sim", -1)
     fun setDefaultSim(sim: Int) = prefs.edit().putInt("default_sim", sim).apply()
 
+    fun getSelectedGoogleAccount(): String? = prefs.getString("selected_google_account", null)
+    fun setSelectedGoogleAccount(email: String?) {
+        if (email.isNullOrBlank()) {
+            prefs.edit().remove("selected_google_account").apply()
+        } else {
+            prefs.edit().putString("selected_google_account", email.trim()).apply()
+        }
+    }
+
     fun isBlockUnknownCallsEnabled(): Boolean = prefs.getBoolean("block_unknown_calls", false)
     fun setBlockUnknownCallsEnabled(enabled: Boolean) = prefs.edit().putBoolean("block_unknown_calls", enabled).apply()
 

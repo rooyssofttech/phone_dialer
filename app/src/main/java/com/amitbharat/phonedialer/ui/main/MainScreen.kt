@@ -3,6 +3,7 @@ package com.amitbharat.phonedialer.ui.main
 import android.app.Activity
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -47,8 +48,11 @@ fun MainScreen(
     favorites: List<Contact>,
     callLogs: List<CallLogItem>,
     speedDials: List<SpeedDialItem>,
+    googleAccounts: List<String> = emptyList(),
+    selectedGoogleAccount: String? = null,
+    onSelectGoogleAccount: (String) -> Unit = {},
     onCallClick: (String, Int) -> Unit,
-    onAddContact: (Contact) -> Unit,
+    onAddContact: (Contact, String?) -> Unit,
     onToggleFavorite: (Contact) -> Unit,
     onDeleteCallLog: (Long) -> Unit,
     onSyncDeviceContacts: () -> Unit,
@@ -132,11 +136,12 @@ fun MainScreen(
     } else if (editingContact != null) {
         com.amitbharat.phonedialer.ui.contacts.AddEditContactScreen(
             initialContact = editingContact,
+            googleAccounts = googleAccounts,
+            selectedGoogleAccount = selectedGoogleAccount,
             onBack = { editingContact = null },
-            onSave = { updated ->
-                onAddContact(updated)
+            onSave = { updated, targetAccount ->
+                onAddContact(updated, targetAccount)
                 editingContact = null
-                Toast.makeText(context, "Contact saved", Toast.LENGTH_SHORT).show()
             }
         )
     } else if (selectedContactDetails != null) {
@@ -191,7 +196,11 @@ fun MainScreen(
             Box(modifier = Modifier.padding(innerPadding)) {
                 SettingsScreen(
                     onThemeChange = onThemeChange,
-                    onOpenAbout = { showAboutScreen = true }
+                    onOpenAbout = { showAboutScreen = true },
+                    googleAccounts = googleAccounts,
+                    selectedGoogleAccount = selectedGoogleAccount,
+                    onSelectGoogleAccount = onSelectGoogleAccount,
+                    onSyncGoogleContacts = onSyncDeviceContacts
                 )
             }
         }
@@ -350,7 +359,18 @@ fun MainScreen(
                         bottom = innerPadding.calculateBottomPadding()
                     )
             ) {
-                when (currentTab) {
+                androidx.compose.animation.AnimatedContent(
+                    targetState = currentTab,
+                    transitionSpec = {
+                        androidx.compose.animation.fadeIn(
+                            animationSpec = androidx.compose.animation.core.tween(160)
+                        ) togetherWith androidx.compose.animation.fadeOut(
+                            animationSpec = androidx.compose.animation.core.tween(120)
+                        )
+                    },
+                    label = "MainTabTransition"
+                ) { activeTab ->
+                when (activeTab) {
                     MainTab.DIALER -> DialerScreen(
                         allContacts = contacts,
                         favorites = favorites,
@@ -381,6 +401,9 @@ fun MainScreen(
                     )
                     MainTab.CONTACTS -> ContactsScreen(
                         contacts = contacts,
+                        googleAccounts = googleAccounts,
+                        selectedGoogleAccount = selectedGoogleAccount,
+                        onSelectGoogleAccount = onSelectGoogleAccount,
                         onCallClick = { num -> onCallClick(num, -1) },
                         onMessageClick = { num ->
                             val digits = num.replace(Regex("[^0-9]"), "")
@@ -434,6 +457,7 @@ fun MainScreen(
                         },
                         scrollToTopTrigger = favoritesScrollToTopTrigger
                     )
+                }
                 }
             }
         }

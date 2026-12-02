@@ -1,11 +1,18 @@
 package com.amitbharat.phonedialer.repository
 
+import android.accounts.Account
+import android.accounts.AccountManager
+import android.content.ContentProviderOperation
 import android.content.ContentResolver
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
+import android.os.Bundle
 import android.provider.ContactsContract
 import com.amitbharat.phonedialer.database.AppDatabase
 import com.amitbharat.phonedialer.database.entity.ContactEntity
 import com.amitbharat.phonedialer.model.Contact
+import com.amitbharat.phonedialer.utils.PreferencesManager
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
@@ -23,12 +30,17 @@ class ContactsRepository(private val context: Context) {
     private val type = object : TypeToken<List<String>>() {}.type
 
     companion object {
+        const val GOOGLE_ACCOUNT_TYPE = "com.google"
+        const val ALL_GMAIL_ACCOUNTS = "ALL_GMAIL"
+
         @Volatile
         private var cachedContacts: List<Contact>? = null
         @Volatile
         private var lastFetchTime: Long = 0L
 
         private val _contactsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<Contact>>(emptyList())
+        private val _selectedAccountFlow = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+        val selectedAccountFlow: kotlinx.coroutines.flow.StateFlow<String?> = _selectedAccountFlow
 
         fun getCachedContacts(): List<Contact> = cachedContacts ?: emptyList()
 
@@ -154,8 +166,280 @@ class ContactsRepository(private val context: Context) {
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun addContact(contact: Contact): Long {
+    fun getGoogleAccounts(): List<String> {
+        val accounts = LinkedHashSet<String>()
+        try {
+            val am = AccountManager.get(context)
+            am.getAccountsByType(GOOGLE_ACCOUNT_TYPE).forEach { acc ->
+                if (acc.name.isNotBlank()) accounts.add(acc.name.trim())
+            }
+        } catch (_: Exception) {}
+
+        // Also discover Google accounts from RawContacts in case AccountManager permission is restricted
+        try {
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(ContactsContract.RawContacts.ACCOUNT_NAME),
+                "${ContactsContract.RawContacts.ACCOUNT_TYPE} = ? AND ${ContactsContract.RawContacts.DELETED} = 0",
+                arrayOf(GOOGLE_ACCOUNT_TYPE),
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_NAME)
+                while (cursor.moveToNext()) {
+                    val name = if (idx >= 0) cursor.getString(idx) else null
+                    if (!name.isNullOrBlank()) accounts.add(name.trim())
+                }
+            }
+        } catch (_: Exception) {}
+
+        return accounts.toList()
+    }
+
+    fun resolveActiveGoogleAccount(): String? {
+        val prefs = PreferencesManager.getInstance(context)
+        val accounts = getGoogleAccounts()
+        val saved = prefs.getSelectedGoogleAccount()
+        if (saved == ALL_GMAIL_ACCOUNTS) {
+            _selectedAccountFlow.value = ALL_GMAIL_ACCOUNTS
+            return ALL_GMAIL_ACCOUNTS
+        }
+        if (!saved.isNullOrBlank() && accounts.contains(saved)) {
+            _selectedAccountFlow.value = saved
+            return saved
+        }
+        if (accounts.isEmpty()) {
+            _selectedAccountFlow.value = null
+            return null
+        }
+
+        // Pick the Gmail account that holds the most contacts by default
+        var bestAccount = accounts.first()
+        var bestCount = -1
+        try {
+            val counts = HashMap<String, Int>()
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(ContactsContract.RawContacts.ACCOUNT_NAME),
+                "${ContactsContract.RawContacts.ACCOUNT_TYPE} = ? AND ${ContactsContract.RawContacts.DELETED} = 0",
+                arrayOf(GOOGLE_ACCOUNT_TYPE),
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_NAME)
+                while (cursor.moveToNext()) {
+                    val accName = if (idx >= 0) cursor.getString(idx) else null
+                    if (!accName.isNullOrBlank()) {
+                        counts[accName] = (counts[accName] ?: 0) + 1
+                    }
+                }
+            }
+            for (acc in accounts) {
+                val c = counts[acc] ?: 0
+                if (c > bestCount) {
+                    bestCount = c
+                    bestAccount = acc
+                }
+            }
+        } catch (_: Exception) {}
+
+        prefs.setSelectedGoogleAccount(bestAccount)
+        _selectedAccountFlow.value = bestAccount
+        return bestAccount
+    }
+
+    fun requestGoogleContactSync(accountEmail: String? = resolveActiveGoogleAccount()) {
+        try {
+            val accountsToSync = if (accountEmail.isNullOrBlank() || accountEmail == ALL_GMAIL_ACCOUNTS) {
+                getGoogleAccounts()
+            } else {
+                listOf(accountEmail)
+            }
+            val extras = Bundle().apply {
+                putBoolean(ContentResolver.SYNC_EXTRAS_MANUAL, true)
+                putBoolean(ContentResolver.SYNC_EXTRAS_EXPEDITED, true)
+            }
+            for (email in accountsToSync) {
+                val account = Account(email, GOOGLE_ACCOUNT_TYPE)
+                ContentResolver.setSyncAutomatically(account, ContactsContract.AUTHORITY, true)
+                ContentResolver.requestSync(account, ContactsContract.AUTHORITY, extras)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    suspend fun setSelectedGoogleAccountAndSync(accountOrAll: String) = withContext(Dispatchers.IO) {
+        PreferencesManager.getInstance(context).setSelectedGoogleAccount(accountOrAll)
+        _selectedAccountFlow.value = accountOrAll
+        requestGoogleContactSync(accountOrAll)
+        syncDeviceContacts()
+    }
+
+    suspend fun enrichContactDetails(contact: Contact): Contact = withContext(Dispatchers.IO) {
+        if (contact.id <= 0) return@withContext contact
+        var email = contact.email
+        var company = contact.company
+        var notes = contact.notes
+        try {
+            context.contentResolver.query(
+                ContactsContract.Data.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.Data.MIMETYPE,
+                    ContactsContract.Data.DATA1,
+                    ContactsContract.Data.DATA4
+                ),
+                "${ContactsContract.Data.CONTACT_ID} = ?",
+                arrayOf(contact.id.toString()),
+                null
+            )?.use { cursor ->
+                val mimeIdx = cursor.getColumnIndex(ContactsContract.Data.MIMETYPE)
+                val d1Idx = cursor.getColumnIndex(ContactsContract.Data.DATA1)
+                while (cursor.moveToNext()) {
+                    val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else continue
+                    val d1 = if (d1Idx >= 0) cursor.getString(d1Idx) else null
+                    when (mime) {
+                        ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE -> if (email.isNullOrBlank() && !d1.isNullOrBlank()) email = d1
+                        ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> if (company.isNullOrBlank() && !d1.isNullOrBlank()) company = d1
+                        ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE -> if (notes.isNullOrBlank() && !d1.isNullOrBlank()) notes = d1
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        contact.copy(email = email, company = company, notes = notes)
+    }
+
+    private fun findRawContactId(contactId: Long, preferredAccount: String?): Long? {
+        if (contactId <= 0) return null
+        var fallbackRawId: Long? = null
+        try {
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.RawContacts._ID,
+                    ContactsContract.RawContacts.ACCOUNT_TYPE,
+                    ContactsContract.RawContacts.ACCOUNT_NAME
+                ),
+                "${ContactsContract.RawContacts.CONTACT_ID} = ? AND ${ContactsContract.RawContacts.DELETED} = 0",
+                arrayOf(contactId.toString()),
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(ContactsContract.RawContacts._ID)
+                val typeIdx = cursor.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_TYPE)
+                val nameIdx = cursor.getColumnIndex(ContactsContract.RawContacts.ACCOUNT_NAME)
+                while (cursor.moveToNext()) {
+                    val rawId = if (idIdx >= 0) cursor.getLong(idIdx) else continue
+                    val type = if (typeIdx >= 0) cursor.getString(typeIdx) else null
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+                    if (type == GOOGLE_ACCOUNT_TYPE && (preferredAccount == null || name == preferredAccount)) {
+                        return rawId
+                    }
+                    if (fallbackRawId == null) fallbackRawId = rawId
+                }
+            }
+        } catch (_: Exception) {}
+        return fallbackRawId
+    }
+
+    suspend fun addContact(contact: Contact, targetGoogleAccount: String? = null): Long = withContext(Dispatchers.IO) {
+        val accountEmail = targetGoogleAccount?.takeIf { it.isNotBlank() && it != ALL_GMAIL_ACCOUNTS }
+            ?: resolveActiveGoogleAccount()?.takeIf { it != ALL_GMAIL_ACCOUNTS }
+            ?: getGoogleAccounts().firstOrNull()
+
+        var newContactId = 0L
+        try {
+            val ops = ArrayList<ContentProviderOperation>()
+            val rawOp = ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
+            if (!accountEmail.isNullOrBlank()) {
+                rawOp.withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, GOOGLE_ACCOUNT_TYPE)
+                rawOp.withValue(ContactsContract.RawContacts.ACCOUNT_NAME, accountEmail)
+            } else {
+                rawOp.withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null as String?)
+                rawOp.withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null as String?)
+            }
+            rawOp.withValue(ContactsContract.RawContacts.STARRED, if (contact.isFavorite) 1 else 0)
+            ops.add(rawOp.build())
+
+            ops.add(
+                ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                    .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                    .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                    .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, contact.name)
+                    .build()
+            )
+
+            contact.numbers.forEachIndexed { idx, num ->
+                if (num.isNotBlank()) {
+                    ops.add(
+                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, num.trim())
+                            .withValue(
+                                ContactsContract.CommonDataKinds.Phone.TYPE,
+                                if (idx == 0) ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE else ContactsContract.CommonDataKinds.Phone.TYPE_OTHER
+                            )
+                            .build()
+                    )
+                }
+            }
+
+            if (!contact.email.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Email.ADDRESS, contact.email.trim())
+                        .withValue(ContactsContract.CommonDataKinds.Email.TYPE, ContactsContract.CommonDataKinds.Email.TYPE_HOME)
+                        .build()
+                )
+            }
+
+            if (!contact.company.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Organization.COMPANY, contact.company.trim())
+                        .withValue(ContactsContract.CommonDataKinds.Organization.TYPE, ContactsContract.CommonDataKinds.Organization.TYPE_WORK)
+                        .build()
+                )
+            }
+
+            if (!contact.notes.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Note.NOTE, contact.notes.trim())
+                        .build()
+                )
+            }
+
+            val results = context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            val rawUri = results.firstOrNull()?.uri
+            if (rawUri != null) {
+                val rawId = ContentUris.parseId(rawUri)
+                context.contentResolver.query(
+                    ContactsContract.RawContacts.CONTENT_URI,
+                    arrayOf(ContactsContract.RawContacts.CONTACT_ID),
+                    "${ContactsContract.RawContacts._ID} = ?",
+                    arrayOf(rawId.toString()),
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        newContactId = c.getLong(0)
+                    }
+                }
+            }
+            if (!accountEmail.isNullOrBlank()) {
+                requestGoogleContactSync(accountEmail)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        val savedId = if (newContactId > 0) newContactId else 0L
         val entity = ContactEntity(
+            id = savedId,
             name = contact.name,
             numbersJson = encodeNumbers(contact.numbers),
             photoUri = contact.photoUri,
@@ -164,10 +448,120 @@ class ContactsRepository(private val context: Context) {
             notes = contact.notes,
             company = contact.company
         )
-        return contactDao.insertContact(entity)
+        val rowId = contactDao.insertContact(entity)
+        syncDeviceContacts()
+        if (savedId > 0) savedId else rowId
     }
 
-    suspend fun updateContact(contact: Contact) {
+    suspend fun updateContact(contact: Contact, targetGoogleAccount: String? = null) = withContext(Dispatchers.IO) {
+        val accountEmail = targetGoogleAccount?.takeIf { it.isNotBlank() && it != ALL_GMAIL_ACCOUNTS }
+            ?: resolveActiveGoogleAccount()?.takeIf { it != ALL_GMAIL_ACCOUNTS }
+            ?: getGoogleAccounts().firstOrNull()
+
+        val rawContactId = findRawContactId(contact.id, accountEmail)
+        if (rawContactId == null) {
+            addContact(contact, accountEmail)
+            return@withContext
+        }
+
+        try {
+            val ops = ArrayList<ContentProviderOperation>()
+            ops.add(
+                ContentProviderOperation.newUpdate(ContactsContract.RawContacts.CONTENT_URI)
+                    .withSelection("${ContactsContract.RawContacts._ID} = ?", arrayOf(rawContactId.toString()))
+                    .withValue(ContactsContract.RawContacts.STARRED, if (contact.isFavorite) 1 else 0)
+                    .build()
+            )
+            ops.add(
+                ContentProviderOperation.newUpdate(ContactsContract.Contacts.CONTENT_URI)
+                    .withSelection("${ContactsContract.Contacts._ID} = ?", arrayOf(contact.id.toString()))
+                    .withValue(ContactsContract.Contacts.STARRED, if (contact.isFavorite) 1 else 0)
+                    .build()
+            )
+
+            // Replace StructuredName, Phone, Email, Organization, Note on this raw contact
+            val dataTypesToReplace = listOf(
+                ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE,
+                ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE,
+                ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE,
+                ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE,
+                ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE
+            )
+            for (mime in dataTypesToReplace) {
+                ops.add(
+                    ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
+                        .withSelection(
+                            "${ContactsContract.Data.RAW_CONTACT_ID} = ? AND ${ContactsContract.Data.MIMETYPE} = ?",
+                            arrayOf(rawContactId.toString(), mime)
+                        )
+                        .build()
+                )
+            }
+
+            ops.add(
+                ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                    .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
+                    .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.StructuredName.CONTENT_ITEM_TYPE)
+                    .withValue(ContactsContract.CommonDataKinds.StructuredName.DISPLAY_NAME, contact.name)
+                    .build()
+            )
+
+            contact.numbers.forEachIndexed { idx, num ->
+                if (num.isNotBlank()) {
+                    ops.add(
+                        ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                            .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
+                            .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Phone.CONTENT_ITEM_TYPE)
+                            .withValue(ContactsContract.CommonDataKinds.Phone.NUMBER, num.trim())
+                            .withValue(
+                                ContactsContract.CommonDataKinds.Phone.TYPE,
+                                if (idx == 0) ContactsContract.CommonDataKinds.Phone.TYPE_MOBILE else ContactsContract.CommonDataKinds.Phone.TYPE_OTHER
+                            )
+                            .build()
+                    )
+                }
+            }
+
+            if (!contact.email.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Email.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Email.ADDRESS, contact.email.trim())
+                        .withValue(ContactsContract.CommonDataKinds.Email.TYPE, ContactsContract.CommonDataKinds.Email.TYPE_HOME)
+                        .build()
+                )
+            }
+
+            if (!contact.company.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Organization.COMPANY, contact.company.trim())
+                        .withValue(ContactsContract.CommonDataKinds.Organization.TYPE, ContactsContract.CommonDataKinds.Organization.TYPE_WORK)
+                        .build()
+                )
+            }
+
+            if (!contact.notes.isNullOrBlank()) {
+                ops.add(
+                    ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+                        .withValue(ContactsContract.Data.RAW_CONTACT_ID, rawContactId)
+                        .withValue(ContactsContract.Data.MIMETYPE, ContactsContract.CommonDataKinds.Note.CONTENT_ITEM_TYPE)
+                        .withValue(ContactsContract.CommonDataKinds.Note.NOTE, contact.notes.trim())
+                        .build()
+                )
+            }
+
+            context.contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+            if (!accountEmail.isNullOrBlank()) {
+                requestGoogleContactSync(accountEmail)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
         val entity = ContactEntity(
             id = contact.id,
             name = contact.name,
@@ -179,6 +573,7 @@ class ContactsRepository(private val context: Context) {
             company = contact.company
         )
         contactDao.insertContact(entity)
+        syncDeviceContacts()
     }
 
     suspend fun deleteContact(contact: Contact) {
@@ -197,6 +592,40 @@ class ContactsRepository(private val context: Context) {
         val result = mutableListOf<Contact>()
         try {
             val resolver = context.contentResolver
+            val activeGoogleAccount = resolveActiveGoogleAccount()
+            val googleAccounts = getGoogleAccounts()
+
+            // Filter contacts to the selected Gmail account (or all Gmail accounts when ALL_GMAIL_ACCOUNTS is active)
+            val allowedGoogleContactIds: HashSet<Long>? = if (googleAccounts.isNotEmpty()) {
+                val ids = HashSet<Long>()
+                val rawSel = if (!activeGoogleAccount.isNullOrBlank() && activeGoogleAccount != ALL_GMAIL_ACCOUNTS) {
+                    "${ContactsContract.RawContacts.ACCOUNT_TYPE} = ? AND ${ContactsContract.RawContacts.ACCOUNT_NAME} = ? AND ${ContactsContract.RawContacts.DELETED} = 0"
+                } else {
+                    "${ContactsContract.RawContacts.ACCOUNT_TYPE} = ? AND ${ContactsContract.RawContacts.DELETED} = 0"
+                }
+                val rawArgs = if (!activeGoogleAccount.isNullOrBlank() && activeGoogleAccount != ALL_GMAIL_ACCOUNTS) {
+                    arrayOf(GOOGLE_ACCOUNT_TYPE, activeGoogleAccount)
+                } else {
+                    arrayOf(GOOGLE_ACCOUNT_TYPE)
+                }
+                resolver.query(
+                    ContactsContract.RawContacts.CONTENT_URI,
+                    arrayOf(ContactsContract.RawContacts.CONTACT_ID),
+                    rawSel,
+                    rawArgs,
+                    null
+                )?.use { rc ->
+                    val cidIdx = rc.getColumnIndex(ContactsContract.RawContacts.CONTACT_ID)
+                    while (rc.moveToNext()) {
+                        val cid = if (cidIdx >= 0) rc.getLong(cidIdx) else 0L
+                        if (cid > 0) ids.add(cid)
+                    }
+                }
+                ids
+            } else {
+                null
+            }
+
             val selection = if (onlyStarred) "${ContactsContract.CommonDataKinds.Phone.STARRED} = 1" else null
             val cursor = resolver.query(
                 ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
@@ -227,6 +656,7 @@ class ContactsRepository(private val context: Context) {
                 while (it.moveToNext()) {
                     val contactId = if (idIdx >= 0) it.getLong(idIdx) else 0L
                     if (contactId <= 0) continue
+                    if (allowedGoogleContactIds != null && !allowedGoogleContactIds.contains(contactId)) continue
 
                     val rawName = if (nameIdx >= 0) it.getString(nameIdx) else null
                     val name = if (!rawName.isNullOrBlank()) rawName.trim() else "Unknown"
@@ -267,10 +697,11 @@ class ContactsRepository(private val context: Context) {
     }
 
     suspend fun syncDeviceContacts() = withContext(Dispatchers.IO) {
-        val contacts = fetchDeviceContactsDirectly()
+        val contacts = deduplicateContacts(fetchDeviceContactsDirectly())
         updateCachedContacts(contacts)
         val entities = contacts.map { c ->
             ContactEntity(
+                id = if (c.id > 0) c.id else 0,
                 name = c.name,
                 numbersJson = encodeNumbers(c.numbers),
                 photoUri = c.photoUri,

@@ -47,6 +47,9 @@ import androidx.compose.ui.text.style.TextAlign
 import java.text.SimpleDateFormat
 import java.util.*
 
+private val smsTimeFormat = java.lang.ThreadLocal.withInitial { SimpleDateFormat("hh:mm a", Locale.getDefault()) }
+private val smsDateFormat = java.lang.ThreadLocal.withInitial { SimpleDateFormat("dd MMM", Locale.getDefault()) }
+
 data class MessageThread(
     val normalizedNumber: String,
     val displayAddress: String,
@@ -135,14 +138,35 @@ fun MessagesScreen(
     }
 
     fun normalizeNumber(raw: String): String {
-        val digits = raw.replace(Regex("[^0-9]"), "")
+        val sb = StringBuilder(raw.length)
+        for (i in 0 until raw.length) {
+            val c = raw[i]
+            if (c in '0'..'9') sb.append(c)
+        }
+        val digits = sb.toString()
         return if (digits.length >= 10) digits.takeLast(10) else digits
     }
 
     var syncTrigger by remember { mutableStateOf(0) }
+    val msgCoroutineScope = rememberCoroutineScope()
 
     val smsRepo = remember { com.amitbharat.phonedialer.repository.SmsRepository.getInstance(context) }
     val threads by smsRepo.threads.collectAsState()
+
+    val contactNameMap = remember(contacts) {
+        val map = HashMap<String, String>(contacts.size * 2)
+        for (c in contacts) {
+            if (c.name.isNotBlank()) {
+                for (num in c.numbers) {
+                    val norm = smsRepo.normalizeNumber(num)
+                    if (norm.isNotBlank() && !map.containsKey(norm)) {
+                        map[norm] = c.name
+                    }
+                }
+            }
+        }
+        map
+    }
 
     LaunchedEffect(contacts, syncTrigger) {
         smsRepo.loadThreads(contacts, forceRefresh = syncTrigger > 0)
@@ -294,9 +318,9 @@ fun MessagesScreen(
                             val formattedTime = remember(thread.latestTimestamp) {
                                 val diff = System.currentTimeMillis() - thread.latestTimestamp
                                 if (diff < 24 * 60 * 60 * 1000) {
-                                    SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(thread.latestTimestamp))
+                                    smsTimeFormat.get()!!.format(Date(thread.latestTimestamp))
                                 } else {
-                                    SimpleDateFormat("dd MMM", Locale.getDefault()).format(Date(thread.latestTimestamp))
+                                    smsDateFormat.get()!!.format(Date(thread.latestTimestamp))
                                 }
                             }
 
@@ -305,7 +329,7 @@ fun MessagesScreen(
                                     .fillMaxWidth()
                                     .padding(vertical = 3.dp)
                                     .clickable {
-                                        kotlinx.coroutines.GlobalScope.launch(Dispatchers.IO) {
+                                        msgCoroutineScope.launch(Dispatchers.IO) {
                                             smsRepo.markThreadAsRead(thread.displayAddress)
                                         }
                                         if (onOpenThread != null) {
@@ -317,11 +341,7 @@ fun MessagesScreen(
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                 shape = RoundedCornerShape(14.dp)
                             ) {
-                                val resolvedName = thread.contactName ?: remember(thread.displayAddress, contacts) {
-                                    val norm = smsRepo.normalizeNumber(thread.displayAddress)
-                                    val match = contacts.find { c -> c.numbers.any { smsRepo.normalizeNumber(it) == norm } }
-                                    match?.name ?: smsRepo.resolveContactName(thread.displayAddress, contacts)
-                                }
+                                val resolvedName = thread.contactName ?: contactNameMap[thread.normalizedNumber]
                                 val hasSavedName = !resolvedName.isNullOrBlank() && resolvedName != thread.displayAddress
 
                                 Row(

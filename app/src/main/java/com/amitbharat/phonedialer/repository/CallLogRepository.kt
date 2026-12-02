@@ -35,6 +35,17 @@ class CallLogRepository(private val context: Context) {
         private var lastRecordingsScanTime: Long = 0L
         @Volatile
         var currentDaysLimit: Int = 15
+        @Volatile
+        var hasMoreCallLogs: Boolean = true
+        @Volatile
+        private var loadedRawOffset: Int = 0
+        @Volatile
+        private var isLoadingMore: Boolean = false
+        @Volatile
+        private var isSyncingLogs: Boolean = false
+
+        private const val INITIAL_PAGE_SIZE = 40
+        private const val PAGE_BATCH_SIZE = 50
 
         private val _callLogsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<CallLogItem>>(emptyList())
 
@@ -98,21 +109,31 @@ class CallLogRepository(private val context: Context) {
                 return@flow
             }
         } else {
-            // Stage 1: Ultra-fast fetch of top 100 call logs (0ms perceived startup!)
+            // Stage 1: Ultra-fast fetch of top 40 call logs (0ms perceived startup!)
             try {
-                val fastLogs = deduplicateLogs(fetchDeviceCallLogsDirectly(daysLimit = null, maxCount = 100, skipRecordings = true))
-                if (fastLogs.isNotEmpty()) {
-                    updateCachedCallLogs(fastLogs)
-                    emit(fastLogs)
+                val (fastLogs, hasMore) = fetchDeviceCallLogsPaged(limit = INITIAL_PAGE_SIZE, offset = 0, skipRecordings = true)
+                val deduped = deduplicateLogs(fastLogs)
+                loadedRawOffset = INITIAL_PAGE_SIZE
+                hasMoreCallLogs = hasMore
+                if (deduped.isNotEmpty()) {
+                    updateCachedCallLogs(deduped)
+                    emit(deduped)
                 }
             } catch (ignored: Exception) {}
         }
 
-        // Stage 2: Query full recent call logs in background
-        val recentLogs = deduplicateLogs(fetchDeviceCallLogsDirectly(daysLimit = null, maxCount = 500, skipRecordings = false))
-        if (recentLogs.isNotEmpty()) {
-            updateCachedCallLogs(recentLogs)
-            emit(recentLogs)
+        // Stage 2: Attach recordings only for the loaded top page if needed (no 500-row scan on launch)
+        val currentCached = cachedCallLogs
+        if (currentCached.isNullOrEmpty() || (now - lastLogFetchTime >= 30_000)) {
+            val targetSize = maxOf(INITIAL_PAGE_SIZE, loadedRawOffset.coerceAtMost(120))
+            val (recentRaw, hasMore) = fetchDeviceCallLogsPaged(limit = targetSize, offset = 0, skipRecordings = false)
+            val recentLogs = deduplicateLogs(recentRaw)
+            loadedRawOffset = targetSize
+            hasMoreCallLogs = hasMore
+            if (recentLogs.isNotEmpty()) {
+                updateCachedCallLogs(recentLogs)
+                emit(recentLogs)
+            }
         }
 
         _callLogsFlow.collect { updatedList ->
@@ -122,12 +143,28 @@ class CallLogRepository(private val context: Context) {
         }
     }.flowOn(Dispatchers.IO)
 
-    suspend fun loadMoreCallLogs(batchCount: Int = 100): List<CallLogItem> = withContext(Dispatchers.IO) {
-        val updated = deduplicateLogs(fetchDeviceCallLogsDirectly(daysLimit = null, maxCount = (cachedCallLogs?.size ?: 100) + batchCount))
-        if (updated.isNotEmpty()) {
-            updateCachedCallLogs(updated)
+    suspend fun loadMoreCallLogs(batchCount: Int = PAGE_BATCH_SIZE): List<CallLogItem> = withContext(Dispatchers.IO) {
+        if (!hasMoreCallLogs || isLoadingMore) {
+            return@withContext cachedCallLogs ?: emptyList()
         }
-        updated
+        isLoadingMore = true
+        try {
+            val existing = cachedCallLogs ?: emptyList()
+            val offset = if (loadedRawOffset > 0) loadedRawOffset else existing.size
+            val (nextRaw, hasMore) = fetchDeviceCallLogsPaged(limit = batchCount, offset = offset, skipRecordings = false)
+            loadedRawOffset = offset + nextRaw.size
+            hasMoreCallLogs = hasMore
+
+            if (nextRaw.isNotEmpty()) {
+                val combined = deduplicateLogs(existing + nextRaw)
+                updateCachedCallLogs(combined)
+                combined
+            } else {
+                existing
+            }
+        } finally {
+            isLoadingMore = false
+        }
     }
 
     suspend fun addCallLog(item: CallLogItem): Long = withContext(Dispatchers.IO) {
@@ -150,6 +187,308 @@ class CallLogRepository(private val context: Context) {
 
     suspend fun clearCallLogs() = withContext(Dispatchers.IO) {
         callLogDao.clearCallLogs()
+    }
+
+    private fun queryCallLogCursor(
+        uri: android.net.Uri,
+        projection: Array<String>,
+        selection: String?,
+        selectionArgs: Array<String>?,
+        limit: Int?,
+        offset: Int = 0
+    ): Pair<android.database.Cursor?, Boolean> {
+        val resolver = context.contentResolver
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && limit != null) {
+            try {
+                val queryArgs = android.os.Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${CallLog.Calls.DATE} DESC")
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, limit + 1)
+                    if (offset > 0) {
+                        putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
+                    }
+                    if (!selection.isNullOrBlank()) {
+                        putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    }
+                    if (selectionArgs != null && selectionArgs.isNotEmpty()) {
+                        putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    }
+                }
+                val c = resolver.query(uri, projection, queryArgs, null)
+                return Pair(c, true)
+            } catch (_: Exception) {
+                // Fall back to standard query if OEM CallLogProvider rejects Bundle limit/offset args
+            }
+        }
+        val sortOrder = "${CallLog.Calls.DATE} DESC"
+        val c = resolver.query(uri, projection, selection, selectionArgs, sortOrder)
+        return Pair(c, false)
+    }
+
+    fun fetchDeviceCallLogsPaged(
+        limit: Int,
+        offset: Int = 0,
+        skipRecordings: Boolean = false
+    ): Pair<List<CallLogItem>, Boolean> {
+        val result = mutableListOf<CallLogItem>()
+        var hasMore = false
+        try {
+            val savedIndex = getSavedContactIndex()
+            val recordingsMap = if (skipRecordings) emptyMap() else getRecordingsMap()
+
+            val extendedProjection = arrayOf(
+                CallLog.Calls._ID,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.CACHED_NAME,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DATE,
+                CallLog.Calls.DURATION,
+                "cnap_name",
+                "asserted_display_name"
+            )
+            val standardProjection = arrayOf(
+                CallLog.Calls._ID,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.CACHED_NAME,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DATE,
+                CallLog.Calls.DURATION
+            )
+
+            val (cursor, usedSqlPaging) = try {
+                queryCallLogCursor(CallLog.Calls.CONTENT_URI, extendedProjection, null, null, limit, offset)
+            } catch (_: Exception) {
+                queryCallLogCursor(CallLog.Calls.CONTENT_URI, standardProjection, null, null, limit, offset)
+            }
+
+            cursor?.use {
+                if (!usedSqlPaging && offset > 0) {
+                    if (!it.moveToPosition(offset - 1)) {
+                        return Pair(emptyList(), false)
+                    }
+                }
+
+                val idIdx = it.getColumnIndex(CallLog.Calls._ID)
+                val numIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
+                val nameIdx = it.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val typeIdx = it.getColumnIndex(CallLog.Calls.TYPE)
+                val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
+                val durIdx = it.getColumnIndex(CallLog.Calls.DURATION)
+                val cnapIdx = it.getColumnIndex("cnap_name")
+                val assertedIdx = it.getColumnIndex("asserted_display_name")
+
+                class TempCallRecord(
+                    val id: Long,
+                    val number: String,
+                    val cleanNum: String,
+                    val last10: String,
+                    val rawName: String?,
+                    val cnapName: String?,
+                    val assertedName: String?,
+                    val callType: CallType,
+                    val date: Long,
+                    val duration: Long
+                )
+
+                val tempRecords = ArrayList<TempCallRecord>(limit)
+                val discoveredGovtNames = HashMap<String, String>()
+                var rawRowsRead = 0
+
+                while (it.moveToNext()) {
+                    if (rawRowsRead >= limit) {
+                        hasMore = true
+                        break
+                    }
+                    rawRowsRead++
+                    val number = if (numIdx >= 0) it.getString(numIdx) ?: "" else ""
+                    if (number.isBlank()) continue
+                    val digitsOnly = extractDigits(number)
+                    if (digitsOnly.length < 3) continue
+                    val cleanNum = extractCleanNumber(number)
+                    val last10 = if (digitsOnly.length >= 10) digitsOnly.takeLast(10) else digitsOnly
+
+                    val id = if (idIdx >= 0) it.getLong(idIdx) else 0L
+                    val rawName = if (nameIdx >= 0) it.getString(nameIdx) else null
+                    val cnapName = if (cnapIdx >= 0) it.getString(cnapIdx) else null
+                    val assertedName = if (assertedIdx >= 0) it.getString(assertedIdx) else null
+                    val rawType = if (typeIdx >= 0) it.getInt(typeIdx) else CallLog.Calls.OUTGOING_TYPE
+                    val date = if (dateIdx >= 0) it.getLong(dateIdx) else System.currentTimeMillis()
+                    val duration = if (durIdx >= 0) it.getLong(durIdx) else 0L
+
+                    val callType = when (rawType) {
+                        CallLog.Calls.INCOMING_TYPE -> CallType.INCOMING
+                        CallLog.Calls.OUTGOING_TYPE -> CallType.OUTGOING
+                        CallLog.Calls.MISSED_TYPE -> CallType.MISSED
+                        CallLog.Calls.REJECTED_TYPE -> CallType.REJECTED
+                        CallLog.Calls.BLOCKED_TYPE -> CallType.BLOCKED
+                        else -> null
+                    } ?: continue
+
+                    val candGovtName = listOfNotNull(cnapName, assertedName, rawName).firstOrNull { cand ->
+                        val trimmed = cand.trim()
+                        trimmed.isNotBlank() &&
+                            trimmed != number &&
+                            trimmed != cleanNum &&
+                            !trimmed.equals("Unknown", ignoreCase = true) &&
+                            !trimmed.equals("Private Number", ignoreCase = true) &&
+                            !trimmed.equals("Private", ignoreCase = true)
+                    }?.trim()
+
+                    if (!candGovtName.isNullOrBlank()) {
+                        if (cleanNum.isNotBlank()) discoveredGovtNames[cleanNum] = candGovtName
+                        if (last10.isNotBlank()) discoveredGovtNames[last10] = candGovtName
+                        CallerIdResolver.cacheCallerId(context, cleanNum, candGovtName)
+                        if (last10.isNotBlank()) CallerIdResolver.cacheCallerId(context, last10, candGovtName)
+                    }
+
+                    tempRecords.add(
+                        TempCallRecord(id, number, cleanNum, last10, rawName, cnapName, assertedName, callType, date, duration)
+                    )
+                }
+
+                for (record in tempRecords) {
+                    val cleanNum = record.cleanNum
+                    val last10 = record.last10
+                    val number = record.number
+                    val savedName = savedIndex.nameMap[cleanNum] ?: if (last10.isNotBlank()) savedIndex.nameMap[last10] else null
+                    val isSaved = savedName != null || savedIndex.exactSet.contains(cleanNum) ||
+                        (last10.isNotBlank() && savedIndex.last10Set.contains(last10))
+
+                    val resolvedName = if (isSaved) {
+                        savedName ?: record.rawName
+                    } else {
+                        val govtName = discoveredGovtNames[cleanNum]
+                            ?: (if (last10.isNotBlank()) discoveredGovtNames[last10] else null)
+                            ?: listOfNotNull(record.cnapName, record.assertedName, record.rawName).firstOrNull { cand ->
+                                val trimmed = cand.trim()
+                                trimmed.isNotBlank() &&
+                                    trimmed != number &&
+                                    trimmed != cleanNum &&
+                                    !trimmed.equals("Unknown", ignoreCase = true) &&
+                                    !trimmed.equals("Private Number", ignoreCase = true) &&
+                                    !trimmed.equals("Private", ignoreCase = true)
+                            }?.trim()
+                        govtName ?: CallerIdResolver.lookupTruecaller(context, cleanNum, last10)
+                    }
+
+                    val recordingPath = recordingsMap[cleanNum]
+                    result.add(
+                        CallLogItem(
+                            id = record.id,
+                            number = number,
+                            name = if (!resolvedName.isNullOrBlank()) resolvedName else null,
+                            callType = record.callType,
+                            timestamp = record.date,
+                            duration = record.duration,
+                            simSlot = 0,
+                            recordingPath = recordingPath,
+                            isSavedContact = isSaved
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return Pair(result, hasMore)
+    }
+
+    suspend fun fetchCallLogsForNumber(
+        number: String,
+        limit: Int = 15,
+        offset: Int = 0
+    ): Pair<List<CallLogItem>, Boolean> = withContext(Dispatchers.IO) {
+        val result = mutableListOf<CallLogItem>()
+        var hasMore = false
+        try {
+            val digits = extractDigits(number)
+            val last10 = if (digits.length >= 10) digits.takeLast(10) else digits
+            if (digits.isBlank()) return@withContext Pair(emptyList(), false)
+
+            val savedIndex = getSavedContactIndex()
+            val projection = arrayOf(
+                CallLog.Calls._ID,
+                CallLog.Calls.NUMBER,
+                CallLog.Calls.CACHED_NAME,
+                CallLog.Calls.TYPE,
+                CallLog.Calls.DATE,
+                CallLog.Calls.DURATION
+            )
+
+            val filterUri = android.net.Uri.withAppendedPath(
+                CallLog.Calls.CONTENT_FILTER_URI,
+                android.net.Uri.encode(if (last10.length >= 7) last10 else number)
+            )
+
+            val (cursor, usedSqlPaging) = try {
+                queryCallLogCursor(filterUri, projection, null, null, limit, offset)
+            } catch (_: Exception) {
+                queryCallLogCursor(
+                    CallLog.Calls.CONTENT_URI,
+                    projection,
+                    "${CallLog.Calls.NUMBER} LIKE ?",
+                    arrayOf("%$last10"),
+                    limit,
+                    offset
+                )
+            }
+
+            cursor?.use {
+                if (!usedSqlPaging && offset > 0) {
+                    if (!it.moveToPosition(offset - 1)) {
+                        return@withContext Pair(emptyList(), false)
+                    }
+                }
+                val idIdx = it.getColumnIndex(CallLog.Calls._ID)
+                val numIdx = it.getColumnIndex(CallLog.Calls.NUMBER)
+                val nameIdx = it.getColumnIndex(CallLog.Calls.CACHED_NAME)
+                val typeIdx = it.getColumnIndex(CallLog.Calls.TYPE)
+                val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
+                val durIdx = it.getColumnIndex(CallLog.Calls.DURATION)
+
+                var rawRead = 0
+                while (it.moveToNext()) {
+                    if (rawRead >= limit) {
+                        hasMore = true
+                        break
+                    }
+                    rawRead++
+                    val rowNum = if (numIdx >= 0) it.getString(numIdx) ?: "" else ""
+                    val cleanNum = extractCleanNumber(rowNum)
+                    val rowDigits = extractDigits(rowNum)
+                    val rowL10 = if (rowDigits.length >= 10) rowDigits.takeLast(10) else rowDigits
+                    val id = if (idIdx >= 0) it.getLong(idIdx) else 0L
+                    val rawName = if (nameIdx >= 0) it.getString(nameIdx) else null
+                    val rawType = if (typeIdx >= 0) it.getInt(typeIdx) else CallLog.Calls.OUTGOING_TYPE
+                    val date = if (dateIdx >= 0) it.getLong(dateIdx) else 0L
+                    val duration = if (durIdx >= 0) it.getLong(durIdx) else 0L
+                    val callType = when (rawType) {
+                        CallLog.Calls.INCOMING_TYPE -> CallType.INCOMING
+                        CallLog.Calls.OUTGOING_TYPE -> CallType.OUTGOING
+                        CallLog.Calls.MISSED_TYPE -> CallType.MISSED
+                        CallLog.Calls.REJECTED_TYPE -> CallType.REJECTED
+                        CallLog.Calls.BLOCKED_TYPE -> CallType.BLOCKED
+                        else -> null
+                    } ?: continue
+
+                    val savedName = savedIndex.nameMap[cleanNum] ?: savedIndex.nameMap[rowL10]
+                    val isSaved = savedName != null || savedIndex.exactSet.contains(cleanNum) || savedIndex.last10Set.contains(rowL10)
+                    result.add(
+                        CallLogItem(
+                            id = id,
+                            number = rowNum,
+                            name = savedName ?: rawName,
+                            callType = callType,
+                            timestamp = date,
+                            duration = duration,
+                            isSavedContact = isSaved
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        Pair(result, hasMore)
     }
 
     fun fetchDeviceCallLogsDirectly(
@@ -240,8 +579,10 @@ class CallLogRepository(private val context: Context) {
                 val tempRecords = ArrayList<TempCallRecord>()
                 val discoveredGovtNames = HashMap<String, String>()
 
+                var reachedLimit = false
                 while (it.moveToNext()) {
                     if (maxCount != null && tempRecords.size >= maxCount) {
+                        reachedLimit = true
                         break
                     }
                     val number = if (numIdx >= 0) it.getString(numIdx) ?: "" else ""
@@ -303,6 +644,9 @@ class CallLogRepository(private val context: Context) {
                             duration = duration
                         )
                     )
+                }
+                if (maxCount == null || maxCount >= 200) {
+                    hasMoreCallLogs = reachedLimit
                 }
 
                 for (record in tempRecords) {
@@ -481,11 +825,21 @@ class CallLogRepository(private val context: Context) {
     }
 
     suspend fun syncDeviceCallLogs() = withContext(Dispatchers.IO) {
-        val freshLogs = deduplicateLogs(fetchDeviceCallLogsDirectly(daysLimit = null, skipRecordings = false))
-        if (freshLogs.isNotEmpty()) {
-            updateCachedCallLogs(freshLogs)
+        if (isSyncingLogs) return@withContext
+        isSyncingLogs = true
+        try {
+            val targetCount = maxOf(INITIAL_PAGE_SIZE, loadedRawOffset.coerceAtMost(120))
+            val (freshRaw, hasMore) = fetchDeviceCallLogsPaged(limit = targetCount, offset = 0, skipRecordings = false)
+            val freshLogs = deduplicateLogs(freshRaw)
+            loadedRawOffset = targetCount
+            hasMoreCallLogs = hasMore
+            if (freshLogs.isNotEmpty()) {
+                updateCachedCallLogs(freshLogs)
+            }
+            callLogDao.clearUnrecordedCallLogs()
+        } finally {
+            isSyncingLogs = false
         }
-        callLogDao.clearUnrecordedCallLogs()
     }
 
     // Speed Dial
