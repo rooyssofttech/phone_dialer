@@ -42,6 +42,7 @@ import com.amitbharat.phonedialer.model.Contact
 import com.amitbharat.phonedialer.ui.theme.AccentGreen
 import com.amitbharat.phonedialer.ui.theme.AccentRed
 import com.amitbharat.phonedialer.utils.ContactAvatar
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -86,17 +87,38 @@ fun ContactDetailsScreen(
     var fetchedLogs by remember(number) { mutableStateOf(initialSeed) }
     var hasMoreFromDevice by remember(number) { mutableStateOf(true) }
     var isLoadingMore by remember(number) { mutableStateOf(false) }
+    var initialLoaded by remember(number) { mutableStateOf(false) }
     var currentOffset by remember(number) { mutableIntStateOf(0) }
+    val coroutineScope = rememberCoroutineScope()
+
+    suspend fun loadNextNumberPage() {
+        if (!hasMoreFromDevice || isLoadingMore) return
+        isLoadingMore = true
+        try {
+            val page = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = currentOffset)
+            if (page.items.isNotEmpty()) {
+                fetchedLogs = (fetchedLogs + page.items).distinctBy { "${it.id}_${it.timestamp}_${it.callType}" }
+            }
+            currentOffset += page.rawRowsConsumed
+            hasMoreFromDevice = page.hasMore && page.rawRowsConsumed > 0
+        } finally {
+            isLoadingMore = false
+        }
+    }
 
     LaunchedEffect(number) {
         isLoadingMore = true
-        val (page1, hasMore) = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = 0)
-        if (page1.isNotEmpty() || !hasMore) {
-            fetchedLogs = page1
+        try {
+            val page1 = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = 0)
+            if (page1.items.isNotEmpty() || !page1.hasMore) {
+                fetchedLogs = page1.items
+            }
+            currentOffset = page1.rawRowsConsumed
+            hasMoreFromDevice = page1.hasMore && page1.rawRowsConsumed > 0
+            initialLoaded = true
+        } finally {
+            isLoadingMore = false
         }
-        currentOffset = page1.size
-        hasMoreFromDevice = hasMore
-        isLoadingMore = false
     }
 
     val filteredLogs = remember(fetchedLogs) {
@@ -130,24 +152,18 @@ fun ContactDetailsScreen(
     val pagedLogs = displayedLogs
 
     val listState = rememberLazyListState()
-    val shouldLoadMore = remember {
-        derivedStateOf {
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 2 && hasMoreFromDevice && !isLoadingMore
-        }
-    }
-
-    LaunchedEffect(shouldLoadMore.value) {
-        if (shouldLoadMore.value && hasMoreFromDevice && !isLoadingMore) {
-            isLoadingMore = true
-            val (nextPage, hasMore) = callLogRepo.fetchCallLogsForNumber(number, limit = 15, offset = currentOffset)
-            if (nextPage.isNotEmpty()) {
-                fetchedLogs = (fetchedLogs + nextPage).distinctBy { "${it.id}_${it.timestamp}_${it.callType}" }
-                currentOffset += nextPage.size
+    // Non-cancelling scroll pagination: triggers smoothly as user scrolls near bottom
+    LaunchedEffect(listState, number, initialLoaded) {
+        if (!initialLoaded) return@LaunchedEffect
+        snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            val total = layoutInfo.totalItemsCount
+            val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+            Pair(total, lastVisible)
+        }.collect { (total, lastVisible) ->
+            if (total > 0 && lastVisible >= total - 3 && hasMoreFromDevice && !isLoadingMore) {
+                loadNextNumberPage()
             }
-            hasMoreFromDevice = hasMore && nextPage.isNotEmpty()
-            isLoadingMore = false
         }
     }
 
@@ -423,14 +439,18 @@ fun ContactDetailsScreen(
                 }
             }
 
-            if (displayedLogs.isEmpty()) {
-                item {
+            if (displayedLogs.isEmpty() && !isLoadingMore) {
+                item(contentType = "empty_state") {
                     Box(modifier = Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
                         Text("No call history recorded for this filter", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
                     }
                 }
             } else {
-                items(pagedLogs, key = { it.id }) { log ->
+                items(
+                    items = pagedLogs,
+                    key = { "${it.id}_${it.timestamp}_${it.callType}" },
+                    contentType = { "detail_call_row" }
+                ) { log ->
                     val (icon, tint, label) = when (log.callType) {
                         CallType.INCOMING -> Triple(Icons.AutoMirrored.Filled.CallReceived, AccentGreen, "Incoming Call")
                         CallType.OUTGOING -> Triple(Icons.AutoMirrored.Filled.CallMade, Color(0xFF3B82F6), "Outgoing Call")
@@ -486,22 +506,33 @@ fun ContactDetailsScreen(
                     }
                 }
 
-                // Loading / Scroll for more indicator
+                // Loading / Scroll for more indicator (also clickable as fallback)
                 if (isLoadingMore || hasMoreFromDevice) {
-                    item {
+                    item(key = "detail_load_more", contentType = "load_more_footer") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 12.dp),
+                                .clickable(enabled = !isLoadingMore) {
+                                    coroutineScope.launch { loadNextNumberPage() }
+                                }
+                                .padding(vertical = 14.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             if (isLoadingMore) {
-                                CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = "Loading older calls…",
+                                        fontSize = 12.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
                             } else {
                                 Text(
                                     text = "Scroll down to load older calls (${pagedLogs.size} loaded)",
                                     fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.primary
                                 )
                             }
                         }

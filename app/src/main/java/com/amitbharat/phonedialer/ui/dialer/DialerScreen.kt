@@ -12,6 +12,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -140,10 +142,10 @@ fun DialerScreen(
     onSearchActive: (Boolean) -> Unit = {},
     onLoadMoreCallLogs: (() -> Unit)? = null,
     scrollToTopTrigger: Int = 0,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val listState = rememberLazyListState()
     val prefs = remember { PreferencesManager.getInstance(context) }
     val vibrator = remember { context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator }
     val isVibrationEnabled = remember { prefs.isVibrationEnabled() }
@@ -272,18 +274,20 @@ fun DialerScreen(
         }
     }
 
-    val shouldLoadMore = remember {
-        derivedStateOf {
-            if (!com.amitbharat.phonedialer.repository.CallLogRepository.hasMoreCallLogs) return@derivedStateOf false
-            val total = listState.layoutInfo.totalItemsCount
-            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            total > 0 && lastVisible >= total - 3
-        }
-    }
+    val hasMoreCallLogs by com.amitbharat.phonedialer.repository.CallLogRepository.hasMoreCallLogsFlow.collectAsState()
+    val isLoadingMoreLogs by com.amitbharat.phonedialer.repository.CallLogRepository.isLoadingMoreFlow.collectAsState()
 
-    LaunchedEffect(shouldLoadMore.value) {
-        if (shouldLoadMore.value && onLoadMoreCallLogs != null) {
-            onLoadMoreCallLogs()
+    // Non-cancelling scroll prefetch: loads older call records automatically when nearing bottom
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            Pair(total, lastVisible)
+        }.collect { (total, lastVisible) ->
+            if (total > 0 && lastVisible >= total - 5 && hasMoreCallLogs && !isLoadingMoreLogs && onLoadMoreCallLogs != null) {
+                onLoadMoreCallLogs()
+            }
         }
     }
 
@@ -481,7 +485,7 @@ fun DialerScreen(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        items(favorites, key = { it.id }) { fav ->
+                        items(favorites, key = { it.id }, contentType = { "favorite_chip" }) { fav ->
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
@@ -657,7 +661,7 @@ fun DialerScreen(
                             contentPadding = PaddingValues(top = 4.dp, bottom = 80.dp)
                         ) {
                             filteredLogs.forEach { (dayHeader, logsInDay) ->
-                                item(key = "header_$dayHeader") {
+                                item(key = "header_$dayHeader", contentType = "day_header") {
                                     Surface(
                                         color = MaterialTheme.colorScheme.background,
                                         modifier = Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 4.dp, start = 4.dp, end = 4.dp)
@@ -671,7 +675,11 @@ fun DialerScreen(
                                     }
                                 }
 
-                                items(logsInDay, key = { it.primaryId.toString() + "_" + it.number + "_" + it.dayKey + "_" + it.callType.name }) { group ->
+                                items(
+                                    items = logsInDay,
+                                    key = { it.primaryId.toString() + "_" + it.number + "_" + it.dayKey + "_" + it.callType.name },
+                                    contentType = { "call_log_row" }
+                                ) { group ->
                                     val (icon, tint) = when (group.callType) {
                                         CallType.INCOMING -> Pair(Icons.AutoMirrored.Filled.CallReceived, AccentGreen)
                                         CallType.OUTGOING -> Pair(Icons.AutoMirrored.Filled.CallMade, Color(0xFF3B82F6))
@@ -699,8 +707,9 @@ fun DialerScreen(
                                             },
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                                         shape = RoundedCornerShape(16.dp),
-                                        elevation = CardDefaults.cardElevation(defaultElevation = if (isDarkTheme) 0.dp else 1.5.dp),
-                                        border = if (isDarkTheme) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f)) else null
+                                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                                        border = if (isDarkTheme) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f))
+                                        else BorderStroke(0.75.dp, Color(0xFFE5E7EB))
                                     ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
@@ -792,13 +801,13 @@ fun DialerScreen(
                                 }
                             }
 
-                        if (onLoadMoreCallLogs != null && callLogs.isNotEmpty() && com.amitbharat.phonedialer.repository.CallLogRepository.hasMoreCallLogs) {
+                        if (onLoadMoreCallLogs != null && callLogs.isNotEmpty() && hasMoreCallLogs) {
                             item(key = "btn_load_more_call_logs") {
                                 Card(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(horizontal = 14.dp, vertical = 8.dp)
-                                        .clickable { onLoadMoreCallLogs() },
+                                        .clickable(enabled = !isLoadingMoreLogs) { onLoadMoreCallLogs() },
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                                     shape = RoundedCornerShape(14.dp)
                                 ) {
@@ -809,19 +818,34 @@ fun DialerScreen(
                                         horizontalArrangement = Arrangement.Center,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            Icons.Default.History,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Text(
-                                            text = "Load Older Calls (+15 days)",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 14.sp,
-                                            color = MaterialTheme.colorScheme.onPrimaryContainer
-                                        )
+                                        if (isLoadingMoreLogs) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "Loading older calls…",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 14.sp,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Default.History,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                text = "Load Older Calls",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 14.sp,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1462,8 +1486,8 @@ fun DialKeyModern(
     modifier: Modifier = Modifier
 ) {
     val view = androidx.compose.ui.platform.LocalView.current
-    val interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    val isPressed by androidx.compose.foundation.interaction.collectIsPressedAsState(interactionSource)
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
     val scale by androidx.compose.animation.core.animateFloatAsState(
         targetValue = if (isPressed) 0.93f else 1f,
         animationSpec = androidx.compose.animation.core.spring(
@@ -1489,7 +1513,7 @@ fun DialKeyModern(
             }
             .combinedClickable(
                 interactionSource = interactionSource,
-                indication = androidx.compose.material3.ripple(),
+                indication = androidx.compose.foundation.LocalIndication.current,
                 onClick = {
                     if (isVibrationEnabled) {
                         view.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP)

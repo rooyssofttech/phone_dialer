@@ -37,15 +37,28 @@ class CallLogRepository(private val context: Context) {
         var currentDaysLimit: Int = 15
         @Volatile
         var hasMoreCallLogs: Boolean = true
+            set(value) {
+                field = value
+                _hasMoreCallLogsFlow.value = value
+            }
         @Volatile
         private var loadedRawOffset: Int = 0
         @Volatile
         private var isLoadingMore: Boolean = false
+            set(value) {
+                field = value
+                _isLoadingMoreFlow.value = value
+            }
         @Volatile
         private var isSyncingLogs: Boolean = false
 
+        private val _hasMoreCallLogsFlow = kotlinx.coroutines.flow.MutableStateFlow(true)
+        val hasMoreCallLogsFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _hasMoreCallLogsFlow
+        private val _isLoadingMoreFlow = kotlinx.coroutines.flow.MutableStateFlow(false)
+        val isLoadingMoreFlow: kotlinx.coroutines.flow.StateFlow<Boolean> = _isLoadingMoreFlow
+
         private const val INITIAL_PAGE_SIZE = 40
-        private const val PAGE_BATCH_SIZE = 50
+        private const val PAGE_BATCH_SIZE = 60
 
         private val _callLogsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<CallLogItem>>(emptyList())
 
@@ -111,9 +124,9 @@ class CallLogRepository(private val context: Context) {
         } else {
             // Stage 1: Ultra-fast fetch of top 40 call logs (0ms perceived startup!)
             try {
-                val (fastLogs, hasMore) = fetchDeviceCallLogsPaged(limit = INITIAL_PAGE_SIZE, offset = 0, skipRecordings = true)
+                val (fastLogs, hasMore, rawConsumed) = fetchDeviceCallLogsPaged(limit = INITIAL_PAGE_SIZE, offset = 0, skipRecordings = true)
                 val deduped = deduplicateLogs(fastLogs)
-                loadedRawOffset = INITIAL_PAGE_SIZE
+                loadedRawOffset = rawConsumed
                 hasMoreCallLogs = hasMore
                 if (deduped.isNotEmpty()) {
                     updateCachedCallLogs(deduped)
@@ -122,17 +135,21 @@ class CallLogRepository(private val context: Context) {
             } catch (ignored: Exception) {}
         }
 
-        // Stage 2: Attach recordings only for the loaded top page if needed (no 500-row scan on launch)
+        // Stage 2: Refresh top page with recordings and merge with any already-loaded older logs
         val currentCached = cachedCallLogs
         if (currentCached.isNullOrEmpty() || (now - lastLogFetchTime >= 30_000)) {
-            val targetSize = maxOf(INITIAL_PAGE_SIZE, loadedRawOffset.coerceAtMost(120))
-            val (recentRaw, hasMore) = fetchDeviceCallLogsPaged(limit = targetSize, offset = 0, skipRecordings = false)
-            val recentLogs = deduplicateLogs(recentRaw)
-            loadedRawOffset = targetSize
-            hasMoreCallLogs = hasMore
-            if (recentLogs.isNotEmpty()) {
-                updateCachedCallLogs(recentLogs)
-                emit(recentLogs)
+            val (recentRaw, hasMore, rawConsumed) = fetchDeviceCallLogsPaged(limit = INITIAL_PAGE_SIZE, offset = 0, skipRecordings = false)
+            val existing = cachedCallLogs ?: emptyList()
+            val mergedLogs = if (existing.size > INITIAL_PAGE_SIZE) {
+                deduplicateLogs(recentRaw + existing)
+            } else {
+                loadedRawOffset = rawConsumed
+                hasMoreCallLogs = hasMore
+                deduplicateLogs(recentRaw)
+            }
+            if (mergedLogs.isNotEmpty()) {
+                updateCachedCallLogs(mergedLogs)
+                emit(mergedLogs)
             }
         }
 
@@ -150,18 +167,34 @@ class CallLogRepository(private val context: Context) {
         isLoadingMore = true
         try {
             val existing = cachedCallLogs ?: emptyList()
-            val offset = if (loadedRawOffset > 0) loadedRawOffset else existing.size
-            val (nextRaw, hasMore) = fetchDeviceCallLogsPaged(limit = batchCount, offset = offset, skipRecordings = false)
-            loadedRawOffset = offset + nextRaw.size
-            hasMoreCallLogs = hasMore
+            var offset = if (loadedRawOffset > 0) loadedRawOffset else existing.size
+            var accum = existing
+            var more = true
+            var attempts = 0
 
-            if (nextRaw.isNotEmpty()) {
-                val combined = deduplicateLogs(existing + nextRaw)
-                updateCachedCallLogs(combined)
-                combined
-            } else {
-                existing
+            // Loop up to 3 pages if a page has duplicates so scrolling/clicking always yields visible older entries
+            while (more && attempts < 3) {
+                attempts++
+                val (nextRaw, hasMore, rawConsumed) = fetchDeviceCallLogsPaged(limit = batchCount, offset = offset, skipRecordings = false)
+                offset += rawConsumed
+                loadedRawOffset = offset
+                more = hasMore && rawConsumed > 0
+                hasMoreCallLogs = more
+
+                if (nextRaw.isNotEmpty()) {
+                    val combined = deduplicateLogs(accum + nextRaw)
+                    val grew = combined.size > accum.size
+                    accum = combined
+                    if (grew) break
+                } else if (!more) {
+                    break
+                }
             }
+
+            if (accum.size > existing.size) {
+                updateCachedCallLogs(accum)
+            }
+            accum
         } finally {
             isLoadingMore = false
         }
@@ -189,6 +222,12 @@ class CallLogRepository(private val context: Context) {
         callLogDao.clearCallLogs()
     }
 
+    private data class PagedLogsResult(
+        val items: List<CallLogItem>,
+        val hasMore: Boolean,
+        val rawRowsConsumed: Int
+    )
+
     private fun queryCallLogCursor(
         uri: android.net.Uri,
         projection: Array<String>,
@@ -198,39 +237,32 @@ class CallLogRepository(private val context: Context) {
         offset: Int = 0
     ): Pair<android.database.Cursor?, Boolean> {
         val resolver = context.contentResolver
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O && limit != null) {
+        val sortOrder = "${CallLog.Calls.DATE} DESC"
+        if (limit != null) {
             try {
-                val queryArgs = android.os.Bundle().apply {
-                    putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "${CallLog.Calls.DATE} DESC")
-                    putInt(ContentResolver.QUERY_ARG_LIMIT, limit + 1)
-                    if (offset > 0) {
-                        putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
-                    }
-                    if (!selection.isNullOrBlank()) {
-                        putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
-                    }
-                    if (selectionArgs != null && selectionArgs.isNotEmpty()) {
-                        putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
-                    }
-                }
-                val c = resolver.query(uri, projection, queryArgs, null)
+                // CallLogProvider natively supports ?limit=X&offset=Y URI query parameters
+                val pagedUri = uri.buildUpon()
+                    .appendQueryParameter(CallLog.Calls.LIMIT_PARAM_KEY, (limit + 1).toString())
+                    .appendQueryParameter(CallLog.Calls.OFFSET_PARAM_KEY, offset.toString())
+                    .build()
+                val c = resolver.query(pagedUri, projection, selection, selectionArgs, sortOrder)
                 return Pair(c, true)
             } catch (_: Exception) {
-                // Fall back to standard query if OEM CallLogProvider rejects Bundle limit/offset args
+                // Fall back to standard query + cursor offset skip if provider rejects limit/offset params
             }
         }
-        val sortOrder = "${CallLog.Calls.DATE} DESC"
         val c = resolver.query(uri, projection, selection, selectionArgs, sortOrder)
         return Pair(c, false)
     }
 
-    fun fetchDeviceCallLogsPaged(
+    private fun fetchDeviceCallLogsPaged(
         limit: Int,
         offset: Int = 0,
         skipRecordings: Boolean = false
-    ): Pair<List<CallLogItem>, Boolean> {
+    ): PagedLogsResult {
         val result = mutableListOf<CallLogItem>()
         var hasMore = false
+        var rawRowsRead = 0
         try {
             val savedIndex = getSavedContactIndex()
             val recordingsMap = if (skipRecordings) emptyMap() else getRecordingsMap()
@@ -263,7 +295,7 @@ class CallLogRepository(private val context: Context) {
             cursor?.use {
                 if (!usedSqlPaging && offset > 0) {
                     if (!it.moveToPosition(offset - 1)) {
-                        return Pair(emptyList(), false)
+                        return PagedLogsResult(emptyList(), false, 0)
                     }
                 }
 
@@ -291,7 +323,6 @@ class CallLogRepository(private val context: Context) {
 
                 val tempRecords = ArrayList<TempCallRecord>(limit)
                 val discoveredGovtNames = HashMap<String, String>()
-                var rawRowsRead = 0
 
                 while (it.moveToNext()) {
                     if (rawRowsRead >= limit) {
@@ -389,20 +420,27 @@ class CallLogRepository(private val context: Context) {
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        return Pair(result, hasMore)
+        return PagedLogsResult(result, hasMore, rawRowsRead)
     }
+
+    data class NumberCallLogsPage(
+        val items: List<CallLogItem>,
+        val hasMore: Boolean,
+        val rawRowsConsumed: Int
+    )
 
     suspend fun fetchCallLogsForNumber(
         number: String,
         limit: Int = 15,
         offset: Int = 0
-    ): Pair<List<CallLogItem>, Boolean> = withContext(Dispatchers.IO) {
+    ): NumberCallLogsPage = withContext(Dispatchers.IO) {
         val result = mutableListOf<CallLogItem>()
         var hasMore = false
+        var rawRead = 0
         try {
             val digits = extractDigits(number)
             val last10 = if (digits.length >= 10) digits.takeLast(10) else digits
-            if (digits.isBlank()) return@withContext Pair(emptyList(), false)
+            if (digits.isBlank()) return@withContext NumberCallLogsPage(emptyList(), false, 0)
 
             val savedIndex = getSavedContactIndex()
             val projection = arrayOf(
@@ -435,7 +473,7 @@ class CallLogRepository(private val context: Context) {
             cursor?.use {
                 if (!usedSqlPaging && offset > 0) {
                     if (!it.moveToPosition(offset - 1)) {
-                        return@withContext Pair(emptyList(), false)
+                        return@withContext NumberCallLogsPage(emptyList(), false, 0)
                     }
                 }
                 val idIdx = it.getColumnIndex(CallLog.Calls._ID)
@@ -445,7 +483,6 @@ class CallLogRepository(private val context: Context) {
                 val dateIdx = it.getColumnIndex(CallLog.Calls.DATE)
                 val durIdx = it.getColumnIndex(CallLog.Calls.DURATION)
 
-                var rawRead = 0
                 while (it.moveToNext()) {
                     if (rawRead >= limit) {
                         hasMore = true
@@ -488,7 +525,7 @@ class CallLogRepository(private val context: Context) {
         } catch (e: Exception) {
             e.printStackTrace()
         }
-        Pair(result, hasMore)
+        NumberCallLogsPage(result, hasMore, rawRead)
     }
 
     fun fetchDeviceCallLogsDirectly(
@@ -828,13 +865,17 @@ class CallLogRepository(private val context: Context) {
         if (isSyncingLogs) return@withContext
         isSyncingLogs = true
         try {
-            val targetCount = maxOf(INITIAL_PAGE_SIZE, loadedRawOffset.coerceAtMost(120))
-            val (freshRaw, hasMore) = fetchDeviceCallLogsPaged(limit = targetCount, offset = 0, skipRecordings = false)
-            val freshLogs = deduplicateLogs(freshRaw)
-            loadedRawOffset = targetCount
-            hasMoreCallLogs = hasMore
-            if (freshLogs.isNotEmpty()) {
-                updateCachedCallLogs(freshLogs)
+            val (freshRaw, hasMore, rawConsumed) = fetchDeviceCallLogsPaged(limit = INITIAL_PAGE_SIZE, offset = 0, skipRecordings = false)
+            val existing = cachedCallLogs ?: emptyList()
+            val merged = if (existing.size > INITIAL_PAGE_SIZE) {
+                deduplicateLogs(freshRaw + existing)
+            } else {
+                loadedRawOffset = rawConsumed
+                hasMoreCallLogs = hasMore
+                deduplicateLogs(freshRaw)
+            }
+            if (merged.isNotEmpty()) {
+                updateCachedCallLogs(merged)
             }
             callLogDao.clearUnrecordedCallLogs()
         } finally {

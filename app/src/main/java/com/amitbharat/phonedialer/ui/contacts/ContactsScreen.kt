@@ -50,6 +50,7 @@ fun ContactsScreen(
     onContactClick: (name: String, number: String, photoUri: String?, contact: Contact) -> Unit,
     onSearchActive: (Boolean) -> Unit = {},
     scrollToTopTrigger: Int = 0,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier
 ) {
     var searchQuery by remember { mutableStateOf("") }
@@ -58,7 +59,6 @@ fun ContactsScreen(
     var showAccountMenu by remember { mutableStateOf(false) }
     var editingContact by remember { mutableStateOf<Contact?>(null) }
     val focusRequester = remember { FocusRequester() }
-    val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(scrollToTopTrigger) {
@@ -271,7 +271,7 @@ fun ContactsScreen(
                                 .simpleScrollbar(state = listState, width = 6.dp, paddingEnd = 2.dp),
                             contentPadding = PaddingValues(top = 4.dp, bottom = 80.dp)
                         ) {
-                            items(filteredContacts, key = { it.id }) { contact ->
+                            items(filteredContacts, key = { it.id }, contentType = { "contact_row" }) { contact ->
                                 ContactItemRow(
                                     contact = contact,
                                     isDark = isDark,
@@ -468,8 +468,9 @@ fun ContactItemRow(
             .clickable { onContactClick() },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
         shape = RoundedCornerShape(14.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
-        border = if (isDark) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f)) else null
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        border = if (isDark) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f))
+        else BorderStroke(0.75.dp, Color(0xFFE5E7EB))
     ) {
         Row(
             modifier = Modifier

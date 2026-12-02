@@ -12,6 +12,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -39,10 +40,13 @@ fun ContactActionButtons(
     val msgTint = if (isDark) Color(0xFF38BDF8) else Color(0xFF0284C7)
     val callTint = if (isDark) Color(0xFF34D399) else Color(0xFF16A34A)
 
-    val isWa = if (contactId != null && contactNumbers.isNotEmpty()) {
-        WhatsAppHelper.isWhatsAppLinked(contactId, contactNumbers)
-    } else {
-        WhatsAppHelper.isWhatsAppLinked(number = number)
+    val waVersion = WhatsAppHelper.updateVersion
+    val isWa = remember(contactId, number, contactNumbers, waVersion) {
+        if (contactId != null && contactNumbers.isNotEmpty()) {
+            WhatsAppHelper.isWhatsAppLinked(contactId, contactNumbers)
+        } else {
+            WhatsAppHelper.isWhatsAppLinked(number = number)
+        }
     }
 
     Row(

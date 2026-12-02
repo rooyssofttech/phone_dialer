@@ -31,9 +31,9 @@ fun FavoritesScreen(
     onMessageClick: (String) -> Unit = {},
     onContactClick: (name: String, number: String, photoUri: String?, contact: Contact) -> Unit,
     scrollToTopTrigger: Int = 0,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier
 ) {
-    val listState = rememberLazyListState()
 
     LaunchedEffect(scrollToTopTrigger) {
         if (scrollToTopTrigger > 0) {
@@ -91,14 +91,15 @@ fun FavoritesScreen(
                 modifier = Modifier.fillMaxSize().simpleScrollbar(listState),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 100.dp)
             ) {
-                items(favorites, key = { "${it.id}_${it.name}" }) { contact ->
+                items(favorites, key = { "${it.id}_${it.name}" }, contentType = { "favorite_row" }) { contact ->
                     val num = contact.numbers.firstOrNull() ?: ""
 
                     Card(
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                        elevation = CardDefaults.cardElevation(defaultElevation = if (isDark) 0.dp else 1.5.dp),
-                        border = if (isDark) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f)) else null,
+                        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+                        border = if (isDark) BorderStroke(1.dp, Color(0xFF282D37).copy(alpha = 0.7f))
+                        else BorderStroke(0.75.dp, Color(0xFFE5E7EB)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(vertical = 4.dp)

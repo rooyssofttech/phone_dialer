@@ -46,7 +46,7 @@ fun AlphabetScroller(
             .onGloballyPositioned { coordinates ->
                 scrollerHeight = coordinates.size.height
             }
-            .pointerInput(Unit) {
+            .pointerInput(letters) {
                 detectTapGestures(
                     onPress = { offset ->
                         handleScroll(offset.y)
@@ -55,7 +55,7 @@ fun AlphabetScroller(
                     }
                 )
             }
-            .pointerInput(Unit) {
+            .pointerInput(letters) {
                 detectDragGestures(
                     onDragStart = { offset -> handleScroll(offset.y) },
                     onDragEnd = { selectedLetter = null },

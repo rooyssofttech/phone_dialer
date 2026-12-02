@@ -202,7 +202,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onThemeChange = { mode -> themeMode = mode },
                     onLoadMoreCallLogs = {
-                        lifecycleScope.launch { callLogRepo.loadMoreCallLogs(50) }
+                        lifecycleScope.launch { callLogRepo.loadMoreCallLogs(80) }
                     }
                 )
 

@@ -81,10 +81,10 @@ fun MessagesScreen(
     onOpenThread: ((MessageThread) -> Unit)? = null,
     onSearchActive: (Boolean) -> Unit = {},
     scrollToTopTrigger: Int = 0,
+    listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val listState = rememberLazyListState()
 
     LaunchedEffect(scrollToTopTrigger) {
         if (scrollToTopTrigger > 0) {
@@ -314,7 +314,7 @@ fun MessagesScreen(
                         modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp).simpleScrollbar(listState),
                         contentPadding = PaddingValues(top = 4.dp, bottom = 80.dp)
                     ) {
-                        items(activeThreads, key = { it.normalizedNumber }) { thread ->
+                        items(activeThreads, key = { it.normalizedNumber }, contentType = { "thread_row" }) { thread ->
                             val formattedTime = remember(thread.latestTimestamp) {
                                 val diff = System.currentTimeMillis() - thread.latestTimestamp
                                 if (diff < 24 * 60 * 60 * 1000) {

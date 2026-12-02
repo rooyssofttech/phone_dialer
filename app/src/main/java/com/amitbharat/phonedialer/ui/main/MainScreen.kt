@@ -76,6 +76,11 @@ fun MainScreen(
     var messagesScrollToTopTrigger by remember { mutableIntStateOf(0) }
     var favoritesScrollToTopTrigger by remember { mutableIntStateOf(0) }
 
+    val dialerListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val contactsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val messagesListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val favoritesListState = androidx.compose.foundation.lazy.rememberLazyListState()
+
     LaunchedEffect(initialTab) {
         if (initialTab != MainTab.DIALER) {
             currentTab = initialTab
@@ -363,9 +368,9 @@ fun MainScreen(
                     targetState = currentTab,
                     transitionSpec = {
                         androidx.compose.animation.fadeIn(
-                            animationSpec = androidx.compose.animation.core.tween(160)
-                        ) togetherWith androidx.compose.animation.fadeOut(
                             animationSpec = androidx.compose.animation.core.tween(120)
+                        ) togetherWith androidx.compose.animation.fadeOut(
+                            animationSpec = androidx.compose.animation.core.tween(90)
                         )
                     },
                     label = "MainTabTransition"
@@ -397,7 +402,8 @@ fun MainScreen(
                         },
                         onSearchActive = { isSearchActive = it },
                         onLoadMoreCallLogs = onLoadMoreCallLogs,
-                        scrollToTopTrigger = dialerScrollToTopTrigger
+                        scrollToTopTrigger = dialerScrollToTopTrigger,
+                        listState = dialerListState
                     )
                     MainTab.CONTACTS -> ContactsScreen(
                         contacts = contacts,
@@ -426,14 +432,16 @@ fun MainScreen(
                             selectedContactDetails = ContactDetailSelection(name, number, photoUri, contact)
                         },
                         onSearchActive = { isSearchActive = it },
-                        scrollToTopTrigger = contactsScrollToTopTrigger
+                        scrollToTopTrigger = contactsScrollToTopTrigger,
+                        listState = contactsListState
                     )
                     MainTab.MESSAGES -> MessagesScreen(
                         contacts = contacts,
                         onCallClick = { num -> onCallClick(num, -1) },
                         onOpenThread = { thread -> activeChatThread = thread },
                         onSearchActive = { isSearchActive = it },
-                        scrollToTopTrigger = messagesScrollToTopTrigger
+                        scrollToTopTrigger = messagesScrollToTopTrigger,
+                        listState = messagesListState
                     )
                     MainTab.FAVORITES -> FavoritesScreen(
                         favorites = favorites,
@@ -455,7 +463,8 @@ fun MainScreen(
                         onContactClick = { name, number, photoUri, contact ->
                             selectedContactDetails = ContactDetailSelection(name, number, photoUri, contact)
                         },
-                        scrollToTopTrigger = favoritesScrollToTopTrigger
+                        scrollToTopTrigger = favoritesScrollToTopTrigger,
+                        listState = favoritesListState
                     )
                 }
                 }
