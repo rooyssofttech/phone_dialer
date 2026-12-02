@@ -477,8 +477,11 @@ object CallManager {
     }
 
     private fun startDurationTimer() {
-        primaryDuration = 0L
-        secondaryDuration = 0L
+        val now = System.currentTimeMillis()
+        val pConnect = primaryCall?.details?.connectTimeMillis ?: 0L
+        primaryDuration = if (pConnect in 1 until now) (now - pConnect) / 1000L else 0L
+        val sConnect = secondaryCall?.details?.connectTimeMillis ?: 0L
+        secondaryDuration = if (sConnect in 1 until now) (now - sConnect) / 1000L else 0L
         durationTimer = object : Runnable {
             override fun run() {
                 if (primaryCall?.state == Call.STATE_ACTIVE) {

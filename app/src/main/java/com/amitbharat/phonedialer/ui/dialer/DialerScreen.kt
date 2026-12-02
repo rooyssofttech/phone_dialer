@@ -143,6 +143,8 @@ fun DialerScreen(
     onLoadMoreCallLogs: (() -> Unit)? = null,
     scrollToTopTrigger: Int = 0,
     listState: androidx.compose.foundation.lazy.LazyListState = rememberLazyListState(),
+    prefillDialNumber: String? = null,
+    prefillDialTrigger: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -171,6 +173,20 @@ fun DialerScreen(
         if (scrollToTopTrigger > 0) {
             isDialpadOpen = false
             listState.animateScrollToItem(0)
+        }
+    }
+
+    LaunchedEffect(prefillDialTrigger) {
+        if (prefillDialTrigger > 0 && !prefillDialNumber.isNullOrBlank()) {
+            numberFieldState = TextFieldValue(
+                text = prefillDialNumber,
+                selection = TextRange(prefillDialNumber.length)
+            )
+            editTextRef.value?.let { et ->
+                et.setText(prefillDialNumber)
+                et.setSelection(prefillDialNumber.length)
+            }
+            isDialpadOpen = true
         }
     }
 

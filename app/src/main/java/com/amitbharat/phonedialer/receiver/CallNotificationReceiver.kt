@@ -17,6 +17,13 @@ class CallNotificationReceiver : BroadcastReceiver() {
             }
             DialerInCallService.ACTION_ANSWER -> {
                 CallManager.answerCall()
+                val activityIntent = Intent(context, com.amitbharat.phonedialer.ui.incall.InCallActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                }
+                try {
+                    context.startActivity(activityIntent)
+                } catch (_: Exception) {
+                }
             }
             DialerInCallService.ACTION_SPEAKER -> {
                 val current = CallManager.callState.value.isSpeakerOn

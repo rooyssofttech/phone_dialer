@@ -42,6 +42,9 @@ class MainActivity : ComponentActivity() {
 
     private var targetTabState = mutableStateOf(com.amitbharat.phonedialer.ui.main.MainTab.DIALER)
     private var targetChatAddressState = mutableStateOf<String?>(null)
+    private var targetDialNumberState = mutableStateOf<String?>(null)
+    private var targetDialTriggerState = mutableIntStateOf(0)
+    private var isDefaultDialerState = mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -68,7 +71,7 @@ class MainActivity : ComponentActivity() {
     private val defaultDialerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        // Handled default dialer result
+        isDefaultDialerState.value = TelecomHelper.isDefaultDialer(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,6 +80,7 @@ class MainActivity : ComponentActivity() {
         contactsRepo = ContactsRepository(this)
         callLogRepo = CallLogRepository(this)
         prefs = PreferencesManager.getInstance(this)
+        isDefaultDialerState.value = TelecomHelper.isDefaultDialer(this)
 
         handleIntent(intent)
         requestRequiredPermissions()
@@ -117,6 +121,9 @@ class MainActivity : ComponentActivity() {
             }
             val targetTab by targetTabState
             val targetChatAddress by targetChatAddressState
+            val targetDialNumber by targetDialNumberState
+            val targetDialTrigger by targetDialTriggerState
+            val isDefaultDialer by isDefaultDialerState
 
             var pendingSimSelectNumber by remember { mutableStateOf<String?>(null) }
             var pendingSimSelectSims by remember { mutableStateOf<List<com.amitbharat.phonedialer.utils.SimSlotInfo>>(emptyList()) }
@@ -161,6 +168,13 @@ class MainActivity : ComponentActivity() {
                     },
                     initialTab = targetTab,
                     initialChatAddress = targetChatAddress,
+                    prefillDialNumber = targetDialNumber,
+                    prefillDialTrigger = targetDialTrigger,
+                    isDefaultDialer = isDefaultDialer,
+                    onRequestDefaultDialer = {
+                        hasCheckedDefaultDialer = false
+                        checkDefaultDialerRole()
+                    },
                     onCallClick = { number, sim ->
                         initiateCall(number, sim)
                     },
@@ -241,12 +255,30 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIntent(intent: Intent?) {
         if (intent == null) return
+        val action = intent.action
+        val scheme = intent.data?.scheme?.lowercase()
         val tabExtra = intent.getStringExtra(EXTRA_OPEN_TAB)
         val chatAddressExtra = intent.getStringExtra(EXTRA_CHAT_ADDRESS)
 
-        if (tabExtra == "MESSAGES" || intent.action == Intent.ACTION_SENDTO || intent.action == Intent.ACTION_VIEW || intent.action == Intent.ACTION_SEND) {
+        if (action == Intent.ACTION_DIAL ||
+            action == Intent.ACTION_CALL_BUTTON ||
+            (action == Intent.ACTION_VIEW && scheme == "tel")
+        ) {
+            targetTabState.value = com.amitbharat.phonedialer.ui.main.MainTab.DIALER
+            val rawTel = intent.data?.schemeSpecificPart?.let { android.net.Uri.decode(it) } ?: ""
+            if (rawTel.isNotBlank()) {
+                targetDialNumberState.value = rawTel
+                targetDialTriggerState.intValue++
+            }
+            return
+        }
+
+        if (tabExtra == "MESSAGES" ||
+            action == Intent.ACTION_SENDTO ||
+            action == Intent.ACTION_SEND ||
+            scheme == "sms" || scheme == "smsto" || scheme == "mms" || scheme == "mmsto"
+        ) {
             targetTabState.value = com.amitbharat.phonedialer.ui.main.MainTab.MESSAGES
-            val scheme = intent.data?.scheme
             if (scheme == "sms" || scheme == "smsto" || scheme == "mms" || scheme == "mmsto") {
                 val ssp = intent.data?.schemeSpecificPart?.substringBefore("?") ?: ""
                 if (ssp.isNotBlank()) {
@@ -289,6 +321,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isDefaultDialerState.value = TelecomHelper.isDefaultDialer(this)
         checkDefaultDialerRole()
         autoSyncAllData()
     }

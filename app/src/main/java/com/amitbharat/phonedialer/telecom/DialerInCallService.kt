@@ -36,8 +36,8 @@ class DialerInCallService : InCallService(), SensorEventListener {
     companion object {
         var instance: DialerInCallService? = null
         const val CALL_CHANNEL_ID = "phone_call_channel"
-        const val INCOMING_CHANNEL_ID = "phone_call_channel"
-        const val ONGOING_CHANNEL_ID = "phone_call_channel"
+        const val INCOMING_CHANNEL_ID = "phone_call_incoming_v2"
+        const val ONGOING_CHANNEL_ID = "phone_call_ongoing_v2"
         private const val NOTIFICATION_ID = 1001
 
         const val ACTION_HANGUP = "com.amitbharat.phonedialer.ACTION_HANGUP"
@@ -50,19 +50,34 @@ class DialerInCallService : InCallService(), SensorEventListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-                // High-priority unified phone call notification channel
-                val callChannel = NotificationChannel(
-                    CALL_CHANNEL_ID,
-                    "Phone Calls",
+                val incomingChannel = NotificationChannel(
+                    INCOMING_CHANNEL_ID,
+                    "Incoming Phone Calls",
                     NotificationManager.IMPORTANCE_HIGH
                 ).apply {
-                    description = "Persistent notification and heads-up alerts for incoming and ongoing phone calls"
-                    setSound(null, null) // System Telecom framework handles the ringtone
+                    description = "Full-screen alerts and controls for incoming phone calls"
+                    setSound(null, null) // System Telecom framework handles ringtone
                     enableVibration(true)
+                    setBypassDnd(true)
                     lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
                 }
 
-                nm.createNotificationChannel(callChannel)
+                // Silent HIGH-importance channel keeps ongoing call pinned in shade & status chip without re-alerting
+                val ongoingChannel = NotificationChannel(
+                    ONGOING_CHANNEL_ID,
+                    "Ongoing Phone Calls",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Persistent live notification and timer for active or dialing calls"
+                    setSound(null, null)
+                    enableVibration(false)
+                    enableLights(false)
+                    setShowBadge(false)
+                    lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                }
+
+                nm.createNotificationChannel(incomingChannel)
+                nm.createNotificationChannel(ongoingChannel)
             }
         }
     }
@@ -70,6 +85,8 @@ class DialerInCallService : InCallService(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
     private var isSensorRegistered = false
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var pendingStopForegroundRunnable: Runnable? = null
 
     private val callCallback = object : Call.Callback() {
         override fun onStateChanged(call: Call, state: Int) {
@@ -93,6 +110,7 @@ class DialerInCallService : InCallService(), SensorEventListener {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createNotificationChannels(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -201,8 +219,8 @@ class DialerInCallService : InCallService(), SensorEventListener {
 
         if (!CallManager.hasCalls()) {
             unregisterFlipSensor()
-            // 800ms debounce to prevent notification vanishing during call handover, reconnection or state settling
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            pendingStopForegroundRunnable?.let { mainHandler.removeCallbacks(it) }
+            val stopRunnable = Runnable {
                 if (!CallManager.hasCalls()) {
                     try {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -211,11 +229,10 @@ class DialerInCallService : InCallService(), SensorEventListener {
                     } catch (e: Exception) {
                         e.printStackTrace()
                     }
-                    if (instance == this) {
-                        instance = null
-                    }
                 }
-            }, 800)
+            }
+            pendingStopForegroundRunnable = stopRunnable
+            mainHandler.postDelayed(stopRunnable, 800)
         } else {
             CallManager.primaryCall?.let { showCallNotification(it) }
         }
@@ -321,10 +338,22 @@ class DialerInCallService : InCallService(), SensorEventListener {
     }
 
     fun showCallNotification(call: Call) {
+        if (call.state == Call.STATE_DISCONNECTED || call.state == Call.STATE_DISCONNECTING) {
+            return
+        }
+        pendingStopForegroundRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingStopForegroundRunnable = null
+        createNotificationChannels(this)
+
         val number = call.details?.handle?.schemeSpecificPart ?: "Phone Call"
-        val callerName = call.details?.callerDisplayName ?: CallManager.callState.value.callerName ?: number
+        val callerName = call.details?.callerDisplayName?.takeIf { it.isNotBlank() }
+            ?: CallManager.callState.value.callerName?.takeIf { it.isNotBlank() }
+            ?: number
         val isIncoming = call.state == Call.STATE_RINGING
-        val isDialing = call.state == Call.STATE_DIALING || call.state == Call.STATE_CONNECTING
+        val isDialing = call.state == Call.STATE_DIALING ||
+            call.state == Call.STATE_CONNECTING ||
+            call.state == Call.STATE_NEW ||
+            call.state == Call.STATE_SELECT_PHONE_ACCOUNT
         val isHolding = call.state == Call.STATE_HOLDING
         val isActive = call.state == Call.STATE_ACTIVE
         val carrierName = getCarrierOrSimName(call)
@@ -337,13 +366,13 @@ class DialerInCallService : InCallService(), SensorEventListener {
             .setImportant(true)
             .build()
 
-        // Target InCallActivity with flags to bring any existing instance immediately to front
+        // Target InCallActivity so tapping the ongoing notification reliably restores the call UI
         val activityIntent = Intent(this, InCallActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
         }
 
         val pendingActivityIntent = PendingIntent.getActivity(
-            this, 0, activityIntent,
+            this, 100, activityIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -352,51 +381,70 @@ class DialerInCallService : InCallService(), SensorEventListener {
                 action = ACTION_REJECT
             }
             val pendingRejectIntent = PendingIntent.getBroadcast(
-                this, 1, rejectIntent,
+                this, 101, rejectIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             val answerIntent = Intent(this, InCallActivity::class.java).apply {
                 action = ACTION_ANSWER
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             }
             val pendingAnswerIntent = PendingIntent.getActivity(
-                this, 2, answerIntent,
+                this, 102, answerIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
             val pendingFullScreenIntent = PendingIntent.getActivity(
-                this, 10, activityIntent,
+                this, 110, activityIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val callStyle = NotificationCompat.CallStyle.forIncomingCall(
-                callerPerson,
-                pendingRejectIntent,
-                pendingAnswerIntent
-            )
+            try {
+                val callStyle = NotificationCompat.CallStyle.forIncomingCall(
+                    callerPerson,
+                    pendingRejectIntent,
+                    pendingAnswerIntent
+                )
 
-            NotificationCompat.Builder(this, CALL_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_notification_phone_retro)
-                .setStyle(callStyle)
-                .addPerson(callerPerson)
-                .setContentTitle(callerName)
-                .setContentText("Incoming call via $carrierName")
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-                .setFullScreenIntent(pendingFullScreenIntent, true)
-                .setContentIntent(pendingActivityIntent)
-                .build()
+                NotificationCompat.Builder(this, INCOMING_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification_phone_retro)
+                    .setStyle(callStyle)
+                    .addPerson(callerPerson)
+                    .setContentTitle(callerName)
+                    .setContentText("Incoming call via $carrierName")
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                    .setFullScreenIntent(pendingFullScreenIntent, true)
+                    .setContentIntent(pendingActivityIntent)
+                    .build()
+            } catch (e: Throwable) {
+                NotificationCompat.Builder(this, INCOMING_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification_phone_retro)
+                    .setContentTitle(callerName)
+                    .setContentText("Incoming call via $carrierName")
+                    .setLargeIcon(avatarBitmap)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                    .setFullScreenIntent(pendingFullScreenIntent, true)
+                    .setContentIntent(pendingActivityIntent)
+                    .addAction(R.drawable.ic_call_end, "Decline", pendingRejectIntent)
+                    .addAction(R.drawable.ic_call, "Answer", pendingAnswerIntent)
+                    .build()
+            }
         } else {
             val hangupIntent = Intent(this, CallNotificationReceiver::class.java).apply {
                 action = ACTION_HANGUP
             }
             val pendingHangupIntent = PendingIntent.getBroadcast(
-                this, 3, hangupIntent,
+                this, 103, hangupIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
@@ -404,7 +452,7 @@ class DialerInCallService : InCallService(), SensorEventListener {
                 action = ACTION_SPEAKER
             }
             val pendingSpeakerIntent = PendingIntent.getBroadcast(
-                this, 5, speakerIntent,
+                this, 105, speakerIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
@@ -412,7 +460,7 @@ class DialerInCallService : InCallService(), SensorEventListener {
                 action = ACTION_MUTE
             }
             val pendingMuteIntent = PendingIntent.getBroadcast(
-                this, 6, muteIntent,
+                this, 106, muteIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
@@ -432,32 +480,61 @@ class DialerInCallService : InCallService(), SensorEventListener {
             val isSpeakerOn = CallManager.callState.value.isSpeakerOn
             val isMuted = CallManager.callState.value.isMuted
 
-            val callStyle = NotificationCompat.CallStyle.forOngoingCall(
-                callerPerson,
-                pendingHangupIntent
-            )
+            try {
+                val callStyle = NotificationCompat.CallStyle.forOngoingCall(
+                    callerPerson,
+                    pendingHangupIntent
+                )
 
-            NotificationCompat.Builder(this, CALL_CHANNEL_ID)
-                .setSmallIcon(R.drawable.ic_notification_phone_retro)
-                .setStyle(callStyle)
-                .addPerson(callerPerson)
-                .setContentTitle(callerName)
-                .setContentText(statusText)
-                .setUsesChronometer(isActive)
-                .setWhen(startTime)
-                .setShowWhen(isActive)
-                .setOngoing(true)
-                .setAutoCancel(false)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_CALL)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-                .setContentIntent(pendingActivityIntent)
-                .addAction(R.drawable.ic_speaker, if (isSpeakerOn) "Speaker on" else "Speaker", pendingSpeakerIntent)
-                .addAction(R.drawable.ic_mic, if (isMuted) "Muted" else "Mute", pendingMuteIntent)
-                .build()
+                NotificationCompat.Builder(this, ONGOING_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification_phone_retro)
+                    .setStyle(callStyle)
+                    .addPerson(callerPerson)
+                    .setContentTitle(callerName)
+                    .setContentText(statusText)
+                    .setUsesChronometer(isActive)
+                    .setWhen(startTime)
+                    .setShowWhen(isActive)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setOnlyAlertOnce(true)
+                    .setColor(0xFF16A34A.toInt())
+                    .setColorized(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                    .setContentIntent(pendingActivityIntent)
+                    .addAction(R.drawable.ic_speaker, if (isSpeakerOn) "Speaker on" else "Speaker", pendingSpeakerIntent)
+                    .addAction(R.drawable.ic_mic, if (isMuted) "Muted" else "Mute", pendingMuteIntent)
+                    .build()
+            } catch (e: Throwable) {
+                NotificationCompat.Builder(this, ONGOING_CHANNEL_ID)
+                    .setSmallIcon(R.drawable.ic_notification_phone_retro)
+                    .setContentTitle(callerName)
+                    .setContentText(statusText)
+                    .setLargeIcon(avatarBitmap)
+                    .setUsesChronometer(isActive)
+                    .setWhen(startTime)
+                    .setShowWhen(isActive)
+                    .setOngoing(true)
+                    .setAutoCancel(false)
+                    .setOnlyAlertOnce(true)
+                    .setColor(0xFF16A34A.toInt())
+                    .setColorized(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setCategory(NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                    .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+                    .setContentIntent(pendingActivityIntent)
+                    .addAction(R.drawable.ic_call_end, "End", pendingHangupIntent)
+                    .addAction(R.drawable.ic_speaker, if (isSpeakerOn) "Speaker on" else "Speaker", pendingSpeakerIntent)
+                    .addAction(R.drawable.ic_mic, if (isMuted) "Muted" else "Mute", pendingMuteIntent)
+                    .build()
+            }
         }
 
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(
@@ -470,8 +547,14 @@ class DialerInCallService : InCallService(), SensorEventListener {
             }
         } catch (e: Exception) {
             e.printStackTrace()
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            nm?.notify(NOTIFICATION_ID, notification)
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+            } catch (ignored: Exception) {
+            }
+            try {
+                nm?.notify(NOTIFICATION_ID, notification)
+            } catch (ignored: Exception) {
+            }
         }
     }
 

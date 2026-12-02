@@ -86,11 +86,10 @@ fun SettingsScreen(
     // Carrier info detection
     val telephonyManager = remember { context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager }
     val simName = remember {
-        val op = telephonyManager?.simOperatorName?.takeIf { it.isNotBlank() } ?: "Jio"
-        "$op 6574"
+        telephonyManager?.simOperatorName?.takeIf { it.isNotBlank() } ?: "SIM 1"
     }
     val simNumber = remember {
-        telephonyManager?.line1Number?.takeIf { it.isNotBlank() } ?: "098628 26574"
+        telephonyManager?.line1Number?.takeIf { it.isNotBlank() } ?: "Carrier SIM"
     }
 
     // System roles verification

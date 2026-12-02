@@ -56,6 +56,54 @@ import kotlinx.coroutines.launch
 class InCallActivity : ComponentActivity() {
 
     private lateinit var callRecorder: CallRecorder
+    private var proximityWakeLock: android.os.PowerManager.WakeLock? = null
+
+    private fun updateProximitySensor(state: ActiveCallState) {
+        val shouldUseProximity = state.hasCall &&
+            state.callState != Call.STATE_RINGING &&
+            state.callState != Call.STATE_DISCONNECTED &&
+            !state.isSpeakerOn &&
+            !state.isBluetoothActive
+
+        try {
+            if (shouldUseProximity) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (proximityWakeLock == null) {
+                    val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                    if (pm != null && pm.isWakeLockLevelSupported(android.os.PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK)) {
+                        proximityWakeLock = pm.newWakeLock(
+                            android.os.PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK,
+                            "PhoneDialer:InCallProximity"
+                        )
+                    }
+                }
+                if (proximityWakeLock?.isHeld == false) {
+                    proximityWakeLock?.acquire(60 * 60 * 1000L)
+                }
+            } else {
+                if (state.hasCall && state.callState != Call.STATE_DISCONNECTED) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                if (proximityWakeLock?.isHeld == true) {
+                    proximityWakeLock?.release(android.os.PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onDestroy() {
+        try {
+            if (proximityWakeLock?.isHeld == true) {
+                proximityWakeLock?.release(android.os.PowerManager.RELEASE_FLAG_WAIT_FOR_NO_PROXIMITY)
+            }
+        } catch (_: Exception) {
+        }
+        proximityWakeLock = null
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -84,6 +132,10 @@ class InCallActivity : ComponentActivity() {
 
         setContent {
             val callState by CallManager.callState.collectAsState()
+
+            LaunchedEffect(callState.hasCall, callState.callState, callState.isSpeakerOn, callState.isBluetoothActive) {
+                updateProximitySensor(callState)
+            }
 
             LaunchedEffect(callState.hasCall, callState.callState, callState.hasSecondaryCall) {
                 if (!callState.hasCall) {

@@ -27,7 +27,8 @@ object TelecomHelper {
         simSlot: Int = -1,
         preferredAccount: android.telecom.PhoneAccountHandle? = null
     ) {
-        val cleanNumber = number.replace("[^0-9+]".toRegex(), "")
+        // Preserve standard dialable characters including USSD/MMI (*, #) and DTMF pauses (,, ;)
+        val cleanNumber = number.replace("[^0-9+*#,;]".toRegex(), "")
         if (cleanNumber.isBlank()) return
         val uri = Uri.fromParts("tel", cleanNumber, null)
         val telecomManager = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager

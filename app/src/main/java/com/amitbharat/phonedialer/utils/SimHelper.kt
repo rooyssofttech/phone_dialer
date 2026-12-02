@@ -162,7 +162,7 @@ object SimHelper {
                     val clean = rawNumber.replace("[^0-9]".toRegex(), "")
                     if (clean.length > 4) clean.takeLast(4) else clean
                 } else {
-                    if (slot == 0) "6574" else ""
+                    ""
                 }
 
                 val matchingHandle = callCapableAccounts.find { handle ->
@@ -191,9 +191,9 @@ object SimHelper {
         }
 
         if (result.isEmpty()) {
-            val op = telephonyManager?.simOperatorName?.takeIf { it.isNotBlank() } ?: "Jio"
-            val line1 = try { telephonyManager?.line1Number ?: "6574" } catch (e: Exception) { "6574" }
-            val displayNum = line1.replace("[^0-9]".toRegex(), "").takeLast(4).ifEmpty { "6574" }
+            val op = telephonyManager?.simOperatorName?.takeIf { it.isNotBlank() } ?: "SIM 1"
+            val line1 = try { telephonyManager?.line1Number ?: "" } catch (e: Exception) { "" }
+            val displayNum = line1.replace("[^0-9]".toRegex(), "").takeLast(4)
             val isDef = userDefaultSimPref == 0 || defaultAccount != null
             result.add(
                 SimSlotInfo(

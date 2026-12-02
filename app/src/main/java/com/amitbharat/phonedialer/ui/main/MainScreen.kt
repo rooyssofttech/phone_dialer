@@ -59,9 +59,15 @@ fun MainScreen(
     onThemeChange: (ThemeMode) -> Unit,
     onLoadMoreCallLogs: (() -> Unit)? = null,
     initialTab: MainTab = MainTab.DIALER,
-    initialChatAddress: String? = null
+    initialChatAddress: String? = null,
+    prefillDialNumber: String? = null,
+    prefillDialTrigger: Int = 0,
+    isDefaultDialer: Boolean = true,
+    onRequestDefaultDialer: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val activeCallState by com.amitbharat.phonedialer.telecom.CallManager.callState.collectAsState()
+    var dismissDefaultBanner by remember { mutableStateOf(false) }
     var currentTab by remember { mutableStateOf(initialTab) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showAboutScreen by remember { mutableStateOf(false) }
@@ -84,6 +90,17 @@ fun MainScreen(
     LaunchedEffect(initialTab) {
         if (initialTab != MainTab.DIALER) {
             currentTab = initialTab
+        }
+    }
+
+    LaunchedEffect(prefillDialTrigger) {
+        if (prefillDialTrigger > 0 && !prefillDialNumber.isNullOrBlank()) {
+            activeChatThread = null
+            editingContact = null
+            selectedContactDetails = null
+            showAboutScreen = false
+            showSettingsScreen = false
+            currentTab = MainTab.DIALER
         }
     }
 
@@ -356,7 +373,7 @@ fun MainScreen(
                 }
             }
         ) { innerPadding ->
-            Box(
+            Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(
@@ -364,6 +381,107 @@ fun MainScreen(
                         bottom = innerPadding.calculateBottomPadding()
                     )
             ) {
+                if (activeCallState.hasCall) {
+                    val mins = activeCallState.callDurationSeconds / 60
+                    val secs = activeCallState.callDurationSeconds % 60
+                    val timerText = String.format("%02d:%02d", mins, secs)
+                    val callLabel = when (activeCallState.callState) {
+                        android.telecom.Call.STATE_RINGING -> "Incoming call"
+                        android.telecom.Call.STATE_DIALING,
+                        android.telecom.Call.STATE_CONNECTING -> "Calling"
+                        android.telecom.Call.STATE_HOLDING -> "On hold"
+                        else -> "Ongoing call • $timerText"
+                    }
+                    Surface(
+                        onClick = {
+                            val inCallIntent = android.content.Intent(
+                                context,
+                                com.amitbharat.phonedialer.ui.incall.InCallActivity::class.java
+                            ).apply {
+                                flags = android.content.Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                                    android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
+                            }
+                            context.startActivity(inCallIntent)
+                        },
+                        color = com.amitbharat.phonedialer.ui.theme.AccentGreen,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.Call,
+                                contentDescription = null,
+                                tint = androidx.compose.ui.graphics.Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${activeCallState.callerName ?: activeCallState.number} • $callLabel",
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Tap to return to call",
+                                    color = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f),
+                                    fontSize = 11.sp
+                                )
+                            }
+                        }
+                    }
+                } else if (!isDefaultDialer && !dismissDefaultBanner && currentTab == MainTab.DIALER) {
+                    Surface(
+                        onClick = onRequestDefaultDialer,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Default.PhoneInTalk,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Set Phone Dialer as default app for calls & notifications",
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = onRequestDefaultDialer) {
+                                Text("Set", fontWeight = FontWeight.Bold)
+                            }
+                            IconButton(
+                                onClick = { dismissDefaultBanner = true },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Dismiss",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 androidx.compose.animation.AnimatedContent(
                     targetState = currentTab,
                     transitionSpec = {
@@ -403,7 +521,9 @@ fun MainScreen(
                         onSearchActive = { isSearchActive = it },
                         onLoadMoreCallLogs = onLoadMoreCallLogs,
                         scrollToTopTrigger = dialerScrollToTopTrigger,
-                        listState = dialerListState
+                        listState = dialerListState,
+                        prefillDialNumber = prefillDialNumber,
+                        prefillDialTrigger = prefillDialTrigger
                     )
                     MainTab.CONTACTS -> ContactsScreen(
                         contacts = contacts,
@@ -466,6 +586,7 @@ fun MainScreen(
                         scrollToTopTrigger = favoritesScrollToTopTrigger,
                         listState = favoritesListState
                     )
+                }
                 }
                 }
             }
