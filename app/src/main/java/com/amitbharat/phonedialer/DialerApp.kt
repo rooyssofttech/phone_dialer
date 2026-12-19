@@ -23,6 +23,8 @@ class DialerApp : Application() {
 
         if (PreferencesManager.getInstance(this).isKeepAliveEnabled()) {
             DialerKeepAliveService.startService(this)
+        } else {
+            DialerKeepAliveService.stopService(this)
         }
     }
 }

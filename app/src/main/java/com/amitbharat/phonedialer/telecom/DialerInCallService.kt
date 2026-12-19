@@ -551,10 +551,10 @@ class DialerInCallService : InCallService(), SensorEventListener {
                 startForeground(NOTIFICATION_ID, notification)
             } catch (ignored: Exception) {
             }
-            try {
-                nm?.notify(NOTIFICATION_ID, notification)
-            } catch (ignored: Exception) {
-            }
+        }
+        try {
+            nm?.notify(NOTIFICATION_ID, notification)
+        } catch (ignored: Exception) {
         }
     }
 

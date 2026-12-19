@@ -69,7 +69,7 @@ class PreferencesManager private constructor(context: Context) {
     fun isAutoFormatNumbersEnabled(): Boolean = prefs.getBoolean("auto_format_numbers", true)
     fun setAutoFormatNumbersEnabled(enabled: Boolean) = prefs.edit().putBoolean("auto_format_numbers", enabled).apply()
 
-    fun isKeepAliveEnabled(): Boolean = prefs.getBoolean("keep_alive_background", true)
+    fun isKeepAliveEnabled(): Boolean = prefs.getBoolean("keep_alive_background", false)
     fun setKeepAliveEnabled(enabled: Boolean) = prefs.edit().putBoolean("keep_alive_background", enabled).apply()
 
     // SMS Message Preferences

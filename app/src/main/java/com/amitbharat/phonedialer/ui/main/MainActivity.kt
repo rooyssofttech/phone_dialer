@@ -87,6 +87,8 @@ class MainActivity : ComponentActivity() {
 
         if (prefs.isKeepAliveEnabled()) {
             com.amitbharat.phonedialer.service.DialerKeepAliveService.startService(this)
+        } else {
+            com.amitbharat.phonedialer.service.DialerKeepAliveService.stopService(this)
         }
 
         onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
@@ -96,7 +98,8 @@ class MainActivity : ComponentActivity() {
         })
 
         lifecycleScope.launch(Dispatchers.IO) {
-            // Immediate background pre-load of SMS threads (WhatsApp contacts refresh is handled by ContactsRepository)
+            kotlinx.coroutines.delay(400)
+            // Defer SMS thread pre-load slightly so cold-start dialer UI renders immediately
             if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
                 com.amitbharat.phonedialer.repository.SmsRepository.getInstance(this@MainActivity)
                     .loadThreads(contactsRepo.getCachedContacts())
@@ -106,9 +109,9 @@ class MainActivity : ComponentActivity() {
         setContent {
             var themeMode by remember { mutableStateOf(prefs.getThemeMode()) }
 
-            val contacts by contactsRepo.getAllContacts().collectAsState(initial = contactsRepo.getCachedContacts())
+            val contacts by contactsRepo.getAllContacts().collectAsState(initial = emptyList())
             val favorites = remember(contacts) { contacts.filter { it.isFavorite } }
-            val callLogs by callLogRepo.getAllCallLogs().collectAsState(initial = callLogRepo.getCachedCallLogs())
+            val callLogs by callLogRepo.getAllCallLogs().collectAsState(initial = emptyList())
             val speedDials by callLogRepo.getSpeedDials().collectAsState(initial = emptyList())
             val selectedGoogleAccount by ContactsRepository.selectedAccountFlow.collectAsState()
             var googleAccounts by remember { mutableStateOf<List<String>>(emptyList()) }
