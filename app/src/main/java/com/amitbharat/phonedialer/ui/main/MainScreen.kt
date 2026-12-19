@@ -251,6 +251,47 @@ fun MainScreen(
                         }
                     },
                     actions = {
+                        val voiceLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                            androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+                        ) { res ->
+                            val spoken = res.data?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                                ?.firstOrNull()?.lowercase(java.util.Locale.ROOT)?.trim()
+                            if (!spoken.isNullOrBlank()) {
+                                when {
+                                    spoken.startsWith("call ") -> {
+                                        val target = spoken.removePrefix("call ").trim()
+                                        val digits = target.filter { it.isDigit() || it == '+' }
+                                        val matched = contacts.firstOrNull {
+                                            it.name.contains(target, ignoreCase = true)
+                                        }?.numbers?.firstOrNull() ?: digits.takeIf { it.length >= 3 }
+                                        if (!matched.isNullOrBlank()) {
+                                            onCallClick(matched, -1)
+                                        } else {
+                                            Toast.makeText(context, "No contact found for \"$target\"", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                    spoken.contains("contact") -> currentTab = MainTab.CONTACTS
+                                    spoken.contains("message") || spoken.contains("sms") -> currentTab = MainTab.MESSAGES
+                                    spoken.contains("favorite") -> currentTab = MainTab.FAVORITES
+                                    spoken.contains("dialer") || spoken.contains("keypad") -> currentTab = MainTab.DIALER
+                                    else -> Toast.makeText(context, "Heard: \"$spoken\" (try: call <name>, contacts, messages)", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                        IconButton(onClick = {
+                            val intent = android.content.Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                                putExtra(android.speech.RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                                putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Say a command (e.g., Call Mom, Contacts)")
+                            }
+                            try {
+                                voiceLauncher.launch(intent)
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "Voice recognition unavailable", Toast.LENGTH_SHORT).show()
+                            }
+                        }) {
+                            Icon(Icons.Default.Mic, contentDescription = "Voice Command")
+                        }
                         IconButton(onClick = { showOverflowMenu = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "More Options")
                         }
